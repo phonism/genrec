@@ -7,20 +7,21 @@ semantic IDs using FAISS OPQ tokenization on sentence embeddings.
 The OPQ tokenizer quantizes item text embeddings into n_codebook discrete
 codes, which serve as the target vocabulary for the RPG model.
 """
+import fcntl
 import json
+import logging
 import math
 import os
-import fcntl
+from typing import Dict, List
+
 import gin
-import logging
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 from tqdm import tqdm
-from typing import Dict, List
 
 from genrec.data.amazon import DATASET_CONFIGS, parse_gzip_json
-from genrec.data.evaluation_protocol import select_protocol_sequences
+from genrec.data.amazon_sequences import AmazonSequenceViews
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +143,7 @@ def _generate_opq_semantic_ids(
 
 
 @gin.configurable
-class AmazonRPGDataset(Dataset):
+class AmazonRPGDataset(AmazonSequenceViews, Dataset):
     """
     Amazon Sequence Dataset for RPG training.
 
@@ -221,46 +222,18 @@ class AmazonRPGDataset(Dataset):
         self._build_item_id2tokens()
 
         # Generate train/valid/test samples
-        self._generate_samples()
+        self._build_split()
+
+    item_id_start = 1
 
     def _load_sequences(self) -> None:
-        """Load user interaction sequences and item metadata from reviews."""
-        config = DATASET_CONFIGS[self.split]
-        reviews_path = os.path.join(self.raw_dir, config["reviews"])
-        meta_path = os.path.join(self.raw_dir, config["meta"])
-
-        # Build user sequences
-        user_sequences: Dict[str, List[tuple]] = {}
-        self.item_id_mapping: Dict[str, int] = {}  # asin -> 1-based ID
-
-        logger.info(f"Loading sequences from {reviews_path}...")
-        for review in tqdm(parse_gzip_json(reviews_path), desc="Processing reviews"):
-            asin = review.get("asin")
-            user_id = review.get("reviewerID")
-            timestamp = review.get("unixReviewTime", 0)
-
-            if asin and user_id:
-                if asin not in self.item_id_mapping:
-                    self.item_id_mapping[asin] = len(self.item_id_mapping) + 1  # 1-based
-                item_id = self.item_id_mapping[asin]
-                if user_id not in user_sequences:
-                    user_sequences[user_id] = []
-                user_sequences[user_id].append((timestamp, item_id))
-
-        selected, self.protocol_info = select_protocol_sequences(
-            user_sequences,
-            self.train_test_split,
-            protocol=self.evaluation_protocol,
-            min_seq_len=self.min_seq_len,
-            temporal_train_ratio=self.temporal_train_ratio,
-            temporal_valid_ratio=self.temporal_valid_ratio,
-        )
-        self.sequences = [[item_id for _, item_id in seq] for _, seq in selected]
-
+        """Load one-based interactions before fitting OPQ on the training prefix."""
+        self._read_interactions()
+        meta_path = os.path.join(self.raw_dir, DATASET_CONFIGS[self.split]["meta"])
         self.num_items = len(self.item_id_mapping) + 1  # +1 for padding at index 0
         self.id2asin = {v: k for k, v in self.item_id_mapping.items()}
         logger.info(
-            f"Loaded {len(self.sequences)} sequences, {self.num_items - 1} items "
+            f"Loaded {len(self.interactions.users)} users, {self.num_items - 1} items "
             f"(protocol={self.evaluation_protocol})"
         )
 
@@ -308,10 +281,9 @@ class AmazonRPGDataset(Dataset):
             sent_embs = self._load_or_create_sentence_embeddings(sent_emb_path)
             logger.info(f"Sentence embeddings shape: {sent_embs.shape}")
 
-            # The selected train sequence includes two removable placeholders,
-            # so seq[:-2] is exactly the protocol-visible training prefix.
+            # OPQ sees only items with a training event, including singleton prefixes.
             train_items = {
-                item_id for seq in self.sequences for item_id in seq[:-2]
+                item_id for _, seq in self.interactions.prefixes("train") for _, item_id in seq
             }
             train_mask = np.zeros(self.num_items - 1, dtype=bool)
             for item_id in train_items:
@@ -415,8 +387,7 @@ class AmazonRPGDataset(Dataset):
         self.samples = []
 
         if self.train_test_split == "train":
-            for full_seq in tqdm(self.sequences, desc="Generating train samples"):
-                seq = full_seq[:-2]  # Exclude valid/test targets
+            for seq in tqdm(self.visible_sequences, desc="Generating train samples"):
                 if len(seq) < 2:
                     continue
 
@@ -440,30 +411,9 @@ class AmazonRPGDataset(Dataset):
                         "labels": labels,
                     })
 
-        elif self.train_test_split == "valid":
-            for full_seq in self.sequences:
-                seq = full_seq[:-1]  # Exclude test target
-                if len(seq) < 2:
-                    continue
-                input_ids = seq[max(0, len(seq) - 1 - self.max_seq_len) : -1]
-                target = seq[-1]
-                self.samples.append({
-                    "input_ids": input_ids,
-                    "labels": [target],
-                    "seq_len": len(input_ids),
-                })
-
-        else:  # test
-            for full_seq in self.sequences:
-                if len(full_seq) < 2:
-                    continue
-                input_ids = full_seq[max(0, len(full_seq) - 1 - self.max_seq_len) : -1]
-                target = full_seq[-1]
-                self.samples.append({
-                    "input_ids": input_ids,
-                    "labels": [target],
-                    "seq_len": len(input_ids),
-                })
+        else:
+            for _, history, target in self.last_transitions(self.max_seq_len):
+                self.samples.append({"input_ids": history, "labels": [target], "seq_len": len(history)})
 
         logger.info(f"Generated {len(self.samples)} {self.train_test_split} samples")
 

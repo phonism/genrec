@@ -3,24 +3,25 @@ Amazon COBRA Dataset for COBRA model training.
 Provides semantic IDs and tokenized text inputs for the SentenceT5 encoder.
 """
 import os
+from collections.abc import Sequence
+from typing import Any, Dict, List
+
 import gin
 import torch
-
 from torch.utils.data import Dataset
-from sentence_transformers import SentenceTransformer
-from typing import Dict, List, Any
 
 from genrec.data.amazon import (
-    AmazonItemDataset,
     DATASET_CONFIGS,
+    AmazonItemDataset,
     parse_gzip_json,
     semantic_id_layer_usage,
+    stable_hash_bucket,
 )
-from genrec.data.evaluation_protocol import select_protocol_sequences
+from genrec.data.amazon_sequences import AmazonSequenceViews
 
 
 @gin.configurable
-class AmazonCobraDataset(Dataset):
+class AmazonCobraDataset(AmazonSequenceViews, Dataset):
     """
     Amazon Sequence Dataset for COBRA training.
 
@@ -48,7 +49,7 @@ class AmazonCobraDataset(Dataset):
         # RQVAE config - should match pretrained model
         rqvae_input_dim: int = 768,
         rqvae_embed_dim: int = 32,
-        rqvae_hidden_dims: List[int] = [512, 256, 128, 64],
+        rqvae_hidden_dims: Sequence[int] = (512, 256, 128, 64),
         rqvae_codebook_size: int = 256,
         rqvae_n_layers: int = 3,
         evaluation_protocol: str = "leave_one_out",
@@ -87,6 +88,8 @@ class AmazonCobraDataset(Dataset):
         pretrained_rqvae_path = pretrained_rqvae_path.format(split=self.split)
 
         # Load SentenceT5 tokenizer
+        from sentence_transformers import SentenceTransformer
+
         st_model = SentenceTransformer(encoder_model_name)
         self.tokenizer = st_model.tokenizer
 
@@ -104,7 +107,7 @@ class AmazonCobraDataset(Dataset):
         rqvae = RqVae(
             input_dim=rqvae_input_dim,
             embed_dim=rqvae_embed_dim,
-            hidden_dims=rqvae_hidden_dims,
+            hidden_dims=list(rqvae_hidden_dims),
             codebook_size=rqvae_codebook_size,
             codebook_kmeans_init=False,
             codebook_normalize=False,
@@ -134,14 +137,13 @@ class AmazonCobraDataset(Dataset):
         )
 
         # Load item metadata for text
+        self._read_interactions()
         self._load_item_metadata()
 
         # Pre-tokenize all item texts (avoids per-sample tokenization in __getitem__)
         self._precompute_item_tokens()
 
-        # Load user sequences and generate samples
-        self._load_sequences()
-        self._generate_samples()
+        self._build_split()
 
     def _format_item_text(self, meta: Dict[str, Any], item_id: int) -> str:
         if self.item_text_format == "paper_attributes":
@@ -167,16 +169,7 @@ class AmazonCobraDataset(Dataset):
         """Load item metadata for text generation."""
         config = DATASET_CONFIGS[self.split]
         meta_path = os.path.join(self.root, "raw", self.split, config["meta"])
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
-
-        # Build item mapping from reviews
-        item_id_mapping: Dict[str, int] = {}
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            if asin and asin not in item_id_mapping:
-                item_id_mapping[asin] = len(item_id_mapping)
-
-        # Load metadata
+        item_id_mapping = self.item_id_mapping
         self.item_texts: Dict[int, str] = {}
         for meta in parse_gzip_json(meta_path):
             asin = meta.get('asin')
@@ -208,90 +201,14 @@ class AmazonCobraDataset(Dataset):
         self.item_token_ids = encoded['input_ids']  # (N, L)
         print(f"Pre-tokenized item tokens shape: {self.item_token_ids.shape}")
 
-    def _load_sequences(self) -> None:
-        """Load user interaction sequences from reviews."""
-        config = DATASET_CONFIGS[self.split]
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
-
-        user_sequences: Dict[str, List[tuple]] = {}
-        item_id_mapping: Dict[str, int] = {}
-
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            user_id = review.get('reviewerID')
-            timestamp = review.get('unixReviewTime', 0)
-
-            if asin and user_id:
-                if asin not in item_id_mapping:
-                    item_id_mapping[asin] = len(item_id_mapping)
-
-                item_id = item_id_mapping[asin]
-                if user_id not in user_sequences:
-                    user_sequences[user_id] = []
-                user_sequences[user_id].append((timestamp, item_id))
-
-        selected, self.protocol_info = select_protocol_sequences(
-            user_sequences,
-            self.train_test_split,
-            protocol=self.evaluation_protocol,
-            min_seq_len=5,
-            temporal_train_ratio=self.temporal_train_ratio,
-            temporal_valid_ratio=self.temporal_valid_ratio,
-        )
-        self.user_ids = [uid for uid, _ in selected]
-        self.sequences = [[item_id for _, item_id in seq] for _, seq in selected]
-
-        print(f"Loaded {len(self.sequences)} user sequences for COBRA "
-              f"(protocol={self.evaluation_protocol})")
-
     def _generate_samples(self) -> None:
-        """Generate training/evaluation samples.
-
-        COBRA uses teacher forcing, so we use full sequence training:
-        - Each user = one sample (no sliding window)
-        - Train: history = seq[:-2], target = seq[-2] (leave last for test)
-        - Valid: history = seq[:-2], target = seq[-2]
-        - Test: history = seq[:-1], target = seq[-1]
-        """
-        self.samples = []
-
-        if self.train_test_split == "train":
-            # Full sequence training: one sample per user
-            for user_idx, full_seq in enumerate(self.sequences):
-                user_id = hash(self.user_ids[user_idx]) % 10000
-                # Leave last 2 items for valid/test, use rest for training
-                seq = full_seq[:-2]
-                if len(seq) >= 2:  # Need at least 2 items (1 history + 1 target)
-                    self.samples.append({
-                        'user_id': user_id,
-                        'history': seq[:-1],  # All but last as history
-                        'target': seq[-1],    # Last as target
-                    })
-        elif self.train_test_split == "valid":
-            for user_idx, full_seq in enumerate(self.sequences):
-                user_id = hash(self.user_ids[user_idx]) % 10000
-                seq = full_seq[:-1]
-                self.samples.append({
-                    'user_id': user_id,
-                    'history': seq[:-1],
-                    'target': seq[-1],
-                })
-        else:  # test
-            for user_idx, full_seq in enumerate(self.sequences):
-                user_id = hash(self.user_ids[user_idx]) % 10000
-                self.samples.append({
-                    'user_id': user_id,
-                    'history': full_seq[:-1],
-                    'target': full_seq[-1],
-                })
+        """COBRA uses the final visible transition of each user on all splits."""
+        self.samples = [
+            {"user_id": stable_hash_bucket(uid, 10000), "history": history, "target": target}
+            for uid, history, target in self.last_transitions(self._max_seq_len)
+        ]
 
         print(f"Generated {len(self.samples)} COBRA samples for {self.train_test_split}")
-
-    def _truncate_history(self, history: List[int]) -> List[int]:
-        """Truncate history to max_seq_len (take last N items)."""
-        if len(history) > self._max_seq_len:
-            return history[-self._max_seq_len:]
-        return history
 
     def _tokenize_items(self, item_ids: List[int]) -> torch.Tensor:
         """Tokenize item texts for SentenceT5 encoder."""
@@ -314,7 +231,7 @@ class AmazonCobraDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         sample = self.samples[idx]
-        history_items = self._truncate_history(sample['history'])
+        history_items = sample['history']
         target_item = sample['target']
 
         # Convert to semantic IDs (flattened)

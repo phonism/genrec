@@ -57,14 +57,14 @@ flowchart LR
 
 ## 张量与 API
 
-`SASRec.forward(input_ids, targets=None, negatives=None)`：
+`SASRec.forward(input_ids, targets=None, negatives=None, *, last_only=False)` 支持以下输入和返回值。
 
 | 张量 | shape | 说明 |
 |---|---|---|
 | `input_ids` | `[B, L]` | 左 padding 的 item ID 序列 |
 | `targets` | `[B, L]` | 每个位置的下一 item；0 被忽略 |
 | `negatives` | `[B, L]` | 仅 BCE 训练需要，每个有效位置一个负样本 |
-| `logits` | `[B, L, V+1]` | CE、无 target 或评测时返回 |
+| `logits` | `[B, L, V+1]` 或 `[B, V+1]` | CE 训练复用同一份全目录分数。评估使用 `last_only=True`，仅投影最后一个隐藏态 |
 | `loss` | scalar 或 `None` | BCE 或 CE 损失 |
 
 !!! note "BCE 返回值"
@@ -93,16 +93,15 @@ flowchart LR
 -\log\left(1-\sigma(h_t^\top E_{n_t})\right).
 \]
 
-这里的负采样只保证 `negative != positive`，不会排除用户历史中的其他 item。BCE 与 CE 是不同实验，不应把结果合并成一个 SASRec 数字。
+默认使用 PyTorch 批量均匀抽样。先从 1 到 `V - 1` 采样，凡是大于等于正样本 ID 的值都加 1，正好跳过正样本。历史中的其他商品仍可能被采到。兼容模式保留原有的 Python 拒绝采样和随机数顺序。BCE 与 CE 的结果应分别报告。
 
 ## 数据流
 
-`AmazonSASRecDataset` 按时间排序用户交互并生成样本。默认 `leave_one_out`：
+`AmazonSASRecDataset` 默认采用 `leave_one_out`。每位用户的最后两次交互分别作验证和测试目标，其余交互用于多位置训练。历史超过 `max_seq_len` 时只保留最近的行为。
 
-- train：保留每位用户除最后两次交互外的序列；collate 将 `history + target` 右移，形成多位置监督；
-- valid：倒数第二个 item 为目标；
-- test：最后一个 item 为目标；
-- 输入超过 `max_seq_len` 时只保留最近行为；batch 内左 padding。
+例如，历史为 `[11, 12]`、目标为 `13` 的样本与长度为 4 的历史同批时，输入为 `[0, 0, 11, 12]`，训练标签为 `[0, 0, 12, 13]`。补齐位置不产生监督。两个真实位置的编号始终为 `max_seq_len - 2` 和 `max_seq_len - 1`，与同批用户的长度无关。
+
+复现旧结果或续训旧断点时使用 `--gin "train.legacy_padding=True"`，以恢复原来的按批位置编号和补齐后移位的标签。新结果的 `config.sequence_supervision` 标记为 `real_pairs_v1`，旧口径标记为 `legacy_padding`。
 
 也可把数据集的 `evaluation_protocol` 绑定为 `global_temporal`。两种协议的数据覆盖不同，输出目录与结果聚合必须分开。评测对目录直接取 Top-K，只排除 padding 0；当前实现**不额外屏蔽历史已交互 item**。
 

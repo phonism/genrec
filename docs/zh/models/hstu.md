@@ -103,14 +103,14 @@ s_{t,j}=h_t^\top E_j,\qquad
 | `input_ids` | `[B,L]` | 左 padding item IDs，0 为 padding |
 | `timestamps` | `[B,L]` | Unix timestamp；关闭 temporal bias 时可为 `None` |
 | `targets` | `[B,L]` | shift 后的 next-item labels |
-| `logits` | `[B,L,V+1]` 或 `None` | sampled-softmax 训练时为 `None` |
+| `logits` | `[B,L,V+1]`、`[B,V+1]` 或 `None` | 评估用 `last_only=True`，sampled-softmax 训练时为 `None` |
 | `loss` | scalar / `None` | CE 或 sampled-softmax |
 
 `score_l2_norm` 与 `score_temperature` 是 score function 的单一事实源；训练器会根据 sampled-softmax 配置构造它们。直接实例化模型时必须保持训练和评测一致。
 
 ## 数据与评测
 
-Amazon adapter 与 SASRec 的 leave-one-out 结构相同，但同时保留每次行为的 timestamp。collate 左 padding 后创建多位置 target；目标位置使用历史最后一个 timestamp 作为占位时间。评测在最后有效位置对完整目录打分，只排除 padding 0，不屏蔽历史 item。
+Amazon adapter 与 SASRec 的 leave-one-out 结构相同，但同时保留每次行为的 timestamp。先根据真实历史创建多位置标签，再将输入、标签和时间戳一起左补零。补齐位置不参与 CE 或 sampled softmax。复现旧实验或续训旧版断点时使用 `--gin "train.legacy_padding=True"`。评测在最后有效位置对完整目录打分，只排除 padding 0，不屏蔽历史 item。
 
 训练器还接受 `dataset_type="ml1m"`，此时使用 `MovieLens1MHSTUDataset`；样本 schema 相同，因此复用 HSTU collate。MovieLens 下载/5-core 行为应与 Amazon 结果分开记录。
 

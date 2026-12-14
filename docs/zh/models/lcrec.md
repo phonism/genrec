@@ -23,7 +23,8 @@ eval batch 4。Beauty/Sports/Toys LOO 三种子 R@10 分别为 0.0729 ± 0.0004�
 0.0399 ± 0.0005、0.0705 ± 0.0041；时间切分单列在
 [BENCHMARKS.md](https://github.com/phonism/genrec/blob/main/BENCHMARKS.md)。
 这与下文 legacy 默认配置不同，也不是原论文数据与 LLaMA-7B 的完整复现。
-评测时 prompt 模板仍会随机选择，尚未实现跨评测的固定模板对照。
+上述快照在评测时随机抽取模板。新训练仍随机抽样，验证和测试按用户固定模板。
+在验证集可穷举 17 个模板，详见[配对评测](../landscape/onerec-paired-evaluation.md)。
 
 - 论文：[Adapting Large Language Models by Integrating Collaborative Semantics for Recommendation](https://arxiv.org/abs/2311.09049)，ICDE 2024。
 - 仓库内保留的官方参考实现：[`reference/LC-Rec/`](https://github.com/phonism/genrec/blob/main/reference/LC-Rec/README.md)。
@@ -129,8 +130,8 @@ SFT prompt + response + EOS
 | 自定义生成 | `LCRec.generate_constrained_beam` | 输入 `[B,L]`；返回 SID `[B,K,C]`、log score `[B,K]` |
 | 备用生成 | `LCRec.generate_topk` | 较早的逐样本 top-k beam；正式 trainer 不走此路径 |
 | 数据 | [`AmazonLCRecDataset`](https://github.com/phonism/genrec/blob/main/genrec/data/amazon_lcrec.py) | dict：task/prompt/response/target item/target SID |
-| collator | [`lcrec_collate_fn`](https://github.com/phonism/genrec/blob/main/genrec/trainers/lcrec_trainer.py) | response label mask；eval left padding |
-| 约束表 | `ConstrainedDecodingHelper` | `position_mask [C+1,V]`、`code_map [C,V]` |
+| collator | [`lcrec_collate_fn`](https://github.com/phonism/genrec/blob/main/genrec/trainers/llm_batches.py) | 训练时屏蔽提示词，评估时左补齐并单独保留文本参考答案 |
+| 约束表 | [`ConstrainedDecodingHelper`](https://github.com/phonism/genrec/blob/main/genrec/trainers/llm_evaluation.py) | `position_mask [C+1,V]`、`code_map [C,V]` |
 | SID resolver | [`SemanticIdItemMapper`](https://github.com/phonism/genrec/blob/main/genrec/modules/metrics.py) | `[B,K,C]` → 去重后的 item IDs `[B,K]` |
 | trainer | [`train`](https://github.com/phonism/genrec/blob/main/genrec/trainers/lcrec_trainer.py) | Accelerate、AdamW、cosine warmup、W&B、周期保存 |
 
@@ -138,7 +139,7 @@ SFT prompt + response + EOS
 
 ```python
 from genrec.models.lcrec import LCRec
-from genrec.trainers.lcrec_trainer import ConstrainedDecodingHelper
+from genrec.trainers.llm_evaluation import ConstrainedDecodingHelper
 
 model = LCRec(pretrained_path="/path/to/Qwen3-1.7B")
 model.add_codebook_tokens(num_codebooks=5, codebook_size=256)
@@ -155,7 +156,7 @@ sem_ids, scores = model.generate_constrained_beam(
 )
 ```
 
-已有 checkpoint 应先用 `load_pretrained(checkpoint_dir)` 载入其中的 model/tokenizer，再基于载入后的 tokenizer 创建 helper。
+训练入口通过 `train.checkpoint_path` 加载模型和词表，再创建解码表和优化器。直接调用模型时可用 `LCRec(pretrained_path=checkpoint_dir)` 读取完整权重。LoRA 目录还需要原始基座与 PEFT。
 
 ## 解码与 item-level 评测
 
@@ -243,7 +244,7 @@ python -m genrec.trainers.lcrec_trainer \
 | save / eval | 每个 epoch |
 | W&B | 默认开启 |
 
-设置 `train.use_lora=True` 时，adapter target 包含 attention 与 MLP projection。若 `peft` 未安装，当前代码只 warning 并继续不带 LoRA 的训练，可能导致显存与实验语义骤变；启动后必须核对 trainable parameter 日志。
+设置 `train.use_lora=True` 时，适配器作用于注意力和 MLP 的投影层。训练需要安装 `peft`，依赖缺失会在构造优化器前报错。可在启动日志中核对可训练参数数量。
 
 ## checkpoint、eval-only 与结果 provenance
 
@@ -288,7 +289,7 @@ python -m genrec.trainers.lcrec_trainer \
 3. **SID Recall 高于 item Recall**：SID collision 使解析前命中偏乐观；主结果只看 item-level。
 4. **换 backbone 后 label 错位**：collator 用 `add_special_tokens=False` 计算 prompt 长度，默认 Qwen 不自动加 BOS。换 tokenizer 时必须验证 special-token 行为与 response mask。
 5. **误以为 `max_text_len` 生效**：LCRec dataset 当前不使用它截断 metadata；调整 `train.max_length` 并检查 SID response 是否被截断。
-6. **LoRA 悄悄退化**：缺 `peft` 时不会 fail fast。把依赖、trainable 参数数和 variant 写入结果 provenance。
+6. **加载 LoRA 目录失败**时，核对 `peft`、适配器对应的基座以及扩展后的分词器词表。
 7. **把 final 当 best**：最终目录只表示最后一轮；正式选择使用 `checkpoint_best/`。
 8. **eval-only 当正式重评**：当前只跑 valid，也不写结果 artifact。完整 benchmark 使用训练器的 validation selection + one-shot test 路径。
 9. **RQ-VAE checkpoint 几何不匹配**：同时核对 encoder、input/latent dims、hidden dims、K 与 C；文件名相似不代表兼容。

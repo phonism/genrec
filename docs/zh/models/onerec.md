@@ -16,8 +16,9 @@
 
 2026-10-22 验收：3 码 SFT 与匹配 GRPO 各完成 18 格（Beauty/Sports/Toys、两种切分、
 seed 42/43/44）。GRPO 验证集选择包含初始 SFT 权重，18 格中有 16 格最终回退；
-只有 Toys LOO 的 seed42/43 选择了训练后的 epoch。当前评测仍在 `__getitem__`
-随机选 prompt 模板，同一权重两次评测可有小幅差异，因此这些差值不能归因于 RL。
+只有 Toys LOO 的 seed42/43 选择了训练后的 epoch。归档评测随机选择模板。
+包括 Home 在内，22 组回退中有 21 组测试 R@10 改变。新版已固定验证和测试模板，
+并记录验证候选和每轮奖励分布，详见[配对复盘](../landscape/onerec-paired-evaluation.md)。
 4 码 suffix 仅保留为 Beauty LOO 三种子消融，R@10 为 0.0727 ± 0.0013；
 3 码主行为 0.0658 ± 0.0016。
 
@@ -191,9 +192,9 @@ python genrec/trainers/onerec_sft_trainer.py \
 
 ### 两类约束并不相同
 
-SFT/CLM 的常规 evaluator 调用 `generate_constrained_beam`：第 $j$ 位只允许第 $j$ 个 codebook 的 token，之后允许 EOS。它保证输出形状合法，但**不保证生成的 code tuple 在 catalog 中存在**。
+SFT 和 CLM 都通过 `generate_constrained_beam` 限制每一位可用的码本 token，并在最后生成 EOS。SFT 还传入目录前缀树，逐步排除目录之外的组合。CLM 只使用位置约束，可能生成目录中不存在的 SID，评估时由商品映射器过滤。
 
-GRPO rollout 额外构建 `PrefixTrie`，trie 叶子来自 catalog 全部 SID，因此 rollout 只生成现存 SID。trainer 启动时若发现 SID token 超出模型配置会输出显式警告；这通常意味着 checkpoint、codebook 或 token 数不一致。
+GRPO 的 `PrefixTrie` 从商品目录的 SID 构建。生成时按当前批次的提示词长度截取新 token，约束表和前缀树复用相同的词表映射。若检查点缺少配置要求的 SID token，或不同码字映射到同一 token，训练入口会报错。
 
 ### SID 到 item
 
@@ -212,13 +213,13 @@ GRPO rollout 额外构建 `PrefixTrie`，trie 叶子来自 catalog 全部 SID，
 |---|---|---|
 | RQ-KMeans | `out/onerec/amazon/<split>/rqkmeans/rqkmeans.pt` | 三层 centroids |
 | SFT | `.../sft/checkpoint_best/` | HF 模型、tokenizer、最佳 item-level checkpoint |
-| SFT | `.../sft/checkpoint_epoch_N/`, `final/`, `results.json` | 周期/最终权重和指标 |
-| GRPO | `.../grpo/checkpoint_epoch_N/`, `final/`, `results.json` | RL 权重与 best-valid 对应测试记录 |
-| CLM | `.../clm/checkpoint_best/`, epoch/final | 实验性 CLM checkpoint |
+| SFT | `.../sft/checkpoint_epoch_N/`, `checkpoint_final/`, `results.json` | 周期/最终权重和指标 |
+| GRPO | `.../grpo/checkpoint_epoch_N/`, `checkpoint_final/`, `results.json` | RL 权重与 best-valid 对应测试记录 |
+| CLM | `.../clm/checkpoint_best/`, `checkpoint_epoch_N/`, `checkpoint_final/`, `results.json` | 选中的权重、周期和最终权重，以及测试指标 |
 
-GRPO 当前不另存名为 `checkpoint_best` 的目录；它保存周期 checkpoint 与 `final`。不要在后续脚本里无条件假设三种 trainer 的目录结构相同。
+SFT 和 CLM 共用训练引擎。它们先按验证集的商品级 Recall@10 选模，回载所选参数后构建测试集。`checkpoint_path` 用于初始化权重和词表，优化器和学习率调度器会重新创建。`eval_only=True` 只评估验证集。GRPO 则保存周期权重与 `checkpoint_final`。
 
-运行需要 `transformers`、`accelerate`、Gin、PyTorch 和物品 encoder；LoRA 路径另需 `peft`。full-parameter GRPO 会同时持有 trainable policy 和独立 frozen reference，显存明显高于 SFT；启用 LoRA 时 reference 通过暂时关闭 adapter 获得。
+运行需要 `transformers`、`accelerate`、Gin、PyTorch 和物品 encoder。启用 LoRA 时需要安装 `peft`。GRPO 使用 `use_lora` 决定训练哪些参数，`beta=0` 只关闭 KL 惩罚。`beta>0` 时，全参数训练会额外加载冻结的参考模型，LoRA 训练通过临时关闭 adapter 获得参考分数。初始 SFT 权重也参与验证集选模，因此 `results.json` 中的 `best_epoch=-1` 表示测试使用的是初始 SFT 权重。
 
 ## 与论文/官方框架的差异
 
@@ -242,13 +243,13 @@ GRPO 当前不另存名为 `checkpoint_best` 的目录；它保存周期 checkpo
 6. **SFT beam 生成不存在的 SID tuple** → 检查调用方是否漏传 `prefix_trie`；当前 SFT trainer 已接入 catalog Trie，仅位置 mask 的外部调用仍可能生成目录外 tuple。
 7. **训练指标很好、诚实 item 指标下降** → 检查 collision 与热门度解析，不要用 SID tuple metric 替代 item metric。
 8. **full-parameter GRPO OOM** → policy 与 frozen reference 同驻显存。降低 batch/length/group size，或评估 LoRA；group size 还会成倍增加 rollout 成本。
-9. **CLM 没有 `checkpoint_best`** → 最优值初始为 0；若所有验证 Recall 都为 0，严格 `>` 比较不会保存 best。周期和 final checkpoint 仍在。
+9. **CLM 没有 `checkpoint_best`** 时，先检查是否关闭了验证。启用验证后，即使第一轮验证 Recall 为 0，也会选中该轮权重。关闭验证时只保存周期和最终权重，跳过测试。
 10. **复现实验数与旧 README 不同** → 先检查 [BENCHMARKS.md](https://github.com/phonism/genrec/blob/main/BENCHMARKS.md) 的协议、seed 和 provenance；历史 SID 结果不能与当前 item-level 结果混用。
 
 ## 扩展点与验证要求
 
 - **替换 tokenizer**：数据类已支持 `tokenizer_type="rqvae"`，但必须同步 code token 数、SID artifact、checkpoint 和 resolver；至少测试每个 item SID 的长度/范围及 collision。
-- **统一 strict trie 推理**：可把 GRPO 的 `PrefixTrie` 抽到共享 decoder，使 SFT、CLM、RL 用同一候选集合；测试应覆盖 EOS、batch beam 和不存在前缀。
+- **对照 CLM 的目录约束**时，可以为 CLM 传入与 SFT 相同的 `PrefixTrie`，分别记录不同解码口径下的覆盖率和商品级指标。
 - **任务重加权**：真正消费 `task_sample_weights` 时要在分布式采样前确定样本分布，并把实际计数写入日志。
 - **更密集的 reward**：新增 reward 必须说明是否依赖 candidate rank、catalog metadata 或 ground truth 注入，并分别记录 reward mean/std、nonzero-group ratio。
 - **LoRA/量化训练**：保留新增 code token 与 `[item_sep]` 的 embedding 可训练性，并验证 `save_pretrained` 后能独立重载。

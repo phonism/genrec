@@ -1,27 +1,22 @@
 """
 rqvae trainer
 """
-import gin
 import os
-import numpy as np
-import time
-import torch
-import wandb
+from functools import partial
 
-from genrec.data.p5_amazon import P5AmazonReviewsItemDataset
-from genrec.data.utils import cycle
-from genrec.models.rqvae import RqVae, QuantizeForwardMode
-from genrec.modules.utils import parse_config, setup_logger, get_run_split
-from genrec.trainers.trainer_utils import setup_accelerator, setup_wandb, set_seed, save_run_results
-import torch.distributed as dist
+import gin
+import numpy as np
+import torch
 from torch.optim import Adagrad, AdamW
 from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.data import BatchSampler
-from torch.utils.data import DataLoader
-from torch.utils.data import RandomSampler
-from torch.utils.data import DistributedSampler
-from transformers import get_linear_schedule_with_warmup
 from tqdm import tqdm
+from transformers import get_linear_schedule_with_warmup
+
+from genrec.data.utils import cycle
+from genrec.models.rqvae import QuantizeForwardMode, RqVae
+from genrec.modules.utils import get_run_split, parse_config
+from genrec.trainers.loaders import make_dataloader
+from genrec.trainers.trainer_utils import save_run_results, set_seed, setup_accelerator, setup_wandb
 
 
 def summarize_semantic_ids(semantic_ids, codebook_size):
@@ -114,7 +109,7 @@ def train(
     learning_rate=0.0001,
     weight_decay=0.01,
     dataset_folder="dataset/amazon",
-    dataset=P5AmazonReviewsItemDataset,
+    dataset=None,
     pretrained_rqvae_path=None,
     save_dir_root="out/rqvae/amazon/",
     use_kmeans_init=True,
@@ -132,7 +127,7 @@ def train(
     vae_n_cat_feats=18,
     vae_input_dim=18,
     vae_embed_dim=16,
-    vae_hidden_dims=[18, 18],
+    vae_hidden_dims=(18, 18),
     vae_codebook_size=32,
     vae_codebook_normalize=False,
     vae_codebook_mode=QuantizeForwardMode.GUMBEL_SOFTMAX,
@@ -154,6 +149,7 @@ def train(
     kmeans_init_samples=20000,
     min_codebook_usage=0.8,
     seed=42,
+    num_workers=16,
 ):
     """
     train rqvae
@@ -166,6 +162,13 @@ def train(
         raise ValueError("Cannot specify both 'epochs' and 'iterations'")
     if not 0.0 <= min_codebook_usage <= 1.0:
         raise ValueError("min_codebook_usage must be in [0, 1]")
+    if dataset is None:
+        # The optional P5 adapter needs torch_geometric. Amazon configs supply
+        # their own dataset and do not need to import that dependency.
+        from genrec.data.p5_amazon import P5AmazonReviewsItemDataset
+
+        dataset = P5AmazonReviewsItemDataset
+        _run_config["dataset"] = dataset
 
     use_epochs = epochs is not None
 
@@ -180,34 +183,19 @@ def train(
 
     device = accelerator.device
 
-    train_dataset = dataset(
-        root=dataset_folder,
-        train_test_split=train_item_split,
-        encoder_model_name=encoder_model_name,
-    )
-
-    train_dataloader = DataLoader(
-        train_dataset, batch_size=batch_size,
-        collate_fn=lambda batch: torch.tensor(batch, dtype=torch.float32),
-        shuffle=True,
-        num_workers=16,
-        pin_memory=True,
-        prefetch_factor=10,
-        persistent_workers=True)
-
-    if do_eval:
-        eval_dataset = dataset(
-            root=dataset_folder,
-            train_test_split=eval_item_split,
-            encoder_model_name=encoder_model_name,
+    def item_loader(phase, shuffle):
+        items = dataset(
+            root=dataset_folder, train_test_split=phase, encoder_model_name=encoder_model_name,
         )
-        eval_dataloader = DataLoader(
-            eval_dataset,
-            batch_size=batch_size, collate_fn=lambda batch: torch.tensor(batch, dtype=torch.float32),
-            num_workers=16,
-            pin_memory=True,
-            prefetch_factor=10,
-            persistent_workers=True)
+        return make_dataloader(
+            items, batch_size=batch_size, shuffle=shuffle, num_workers=num_workers,
+            collate_fn=partial(torch.tensor, dtype=torch.float32), pin_memory=True,
+            prefetch_factor=10 if num_workers else None, persistent_workers=bool(num_workers),
+        )
+
+    train_dataloader = item_loader(train_item_split, shuffle=True)
+    if do_eval:
+        eval_dataloader = item_loader(eval_item_split, shuffle=False)
 
     # Calculate total steps
     steps_per_epoch = len(train_dataloader)
@@ -227,7 +215,7 @@ def train(
     model = RqVae(
         input_dim=vae_input_dim,
         embed_dim=vae_embed_dim,
-        hidden_dims=vae_hidden_dims,
+        hidden_dims=list(vae_hidden_dims),
         codebook_size=vae_codebook_size,
         codebook_kmeans_init=use_kmeans_init and pretrained_rqvae_path is None,
         codebook_normalize=vae_codebook_normalize,
@@ -273,6 +261,8 @@ def train(
         raise ValueError(f"unsupported lr_schedule={lr_schedule!r}")
 
     if wandb_logging and accelerator.is_main_process:
+        import wandb
+
         setup_wandb(
             project=wandb_project,
             run_name=wandb_run_name,
@@ -636,7 +626,7 @@ def train(
 
                 pbar.update(1)
 
-    if wandb_logging:
+    if wandb_logging and accelerator.is_main_process:
         wandb.finish()
 
     if accelerator.is_main_process:

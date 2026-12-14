@@ -1,15 +1,13 @@
 """
 encoder module
 """
-from torch import nn
+from typing import List
+
 import torch
 import torch.nn.functional as F
-from sentence_transformers import SentenceTransformer
-from transformers import AutoTokenizer, AutoModel, T5EncoderModel, T5Config
+from torch import Tensor, nn
+
 from genrec.modules.normalize import L2Norm
-from typing import List
-from torch import nn
-from torch import Tensor
 
 
 class LightT5Encoder(nn.Module):
@@ -147,6 +145,8 @@ class SentenceT5Encoder(nn.Module):
             model_name: path to the pretrained model
             output_dim: output embedding dimension (768 for base, 768 for xl after dense)
         """
+        from sentence_transformers import SentenceTransformer
+
         super().__init__()
         full_model = SentenceTransformer(model_name)
 
@@ -241,6 +241,8 @@ class ErnieEncoder(nn.Module):
             model_name: path to the model
             out_dim: output dimension
         """
+        from transformers import AutoModel, AutoTokenizer
+
         super().__init__()
         self.out_dim = out_dim
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
@@ -276,7 +278,6 @@ class ErnieEncoder(nn.Module):
         elif isinstance(texts[0], str):
             texts = [[t] for t in texts]           # (B,1)
 
-        B, T = len(texts), len(texts[0])           # (B,T)
         flat_texts = [t for seq in texts for t in seq]     # length B*T
 
         batch_tokens = self.tokenizer(
@@ -329,6 +330,8 @@ class BgeEncoder(nn.Module):
     BGE Encoder
     """
     def __init__(self, model_name="./models_hub/bge-base-zh"):
+        from transformers import AutoModel, AutoTokenizer
+
         super().__init__()
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.backbone = AutoModel.from_pretrained(model_name)
@@ -476,6 +479,8 @@ class MLP(nn.Module):
         return self.mlp(x)
 
 if __name__ == "__main__":
+    from sentence_transformers import SentenceTransformer
+
     bge = SentenceTransformer("./models_hub/bge-base-zh")
     bge_new = BgeEncoder("./models_hub/bge-base-zh")
     print(bge.encode(["hello world"])[0][:10])

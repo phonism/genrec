@@ -7,13 +7,13 @@ required by these models. The industrial RankMixer release is a different scope.
 """
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Mapping
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from genrec.core.data import ranking_feature_specs
 
 
 class RankingRMSNorm(nn.Module):
@@ -24,20 +24,6 @@ class RankingRMSNorm(nn.Module):
 
     def forward(self, x):
         return self.gamma * (x / torch.sqrt(x.square().mean(-1, keepdim=True) + self.eps))
-
-
-def ranking_feature_specs(feature_map):
-    if isinstance(feature_map, (str, Path)):
-        feature_map = json.loads(Path(feature_map).read_text())
-    features = feature_map.get("features", feature_map)
-    if isinstance(features, list):
-        features = {name: spec for field in features for name, spec in field.items()}
-    if not isinstance(features, Mapping) or not features:
-        raise ValueError("feature_map must contain ordered numeric/categorical fields")
-    for name, spec in features.items():
-        if spec["type"] not in {"numeric", "categorical"}:
-            raise ValueError(f"Unsupported ranking feature {name}: {spec['type']}")
-    return dict(features)
 
 
 class _FeatureEmbeddingDict(nn.Module):

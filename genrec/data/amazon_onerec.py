@@ -10,21 +10,22 @@ OneRec uses 4 training tasks (simplified from LCRec's 6):
 Uses 3 codebooks (vs LCRec's 5).
 """
 import os
+import random
+from collections.abc import Sequence
+from typing import Any, Dict, List, Optional, Set
+
 import gin
 import torch
-import random
-from collections import defaultdict
-
 from torch.utils.data import Dataset
-from typing import Dict, List, Any, Optional, Set
 
+from genrec.core.tokenizer import append_disambiguation_code
 from genrec.data.amazon import (
-    AmazonItemDataset,
     DATASET_CONFIGS,
+    AmazonItemDataset,
     parse_gzip_json,
 )
-from genrec.data.evaluation_protocol import select_protocol_sequences
-
+from genrec.data.amazon_sequences import AmazonPromptDataset, AmazonSequenceViews
+from genrec.data.eval_prompts import EvaluationPrompts
 
 # SFT prompt format (same as LCRec)
 SFT_PROMPT = (
@@ -41,33 +42,8 @@ def add_disambiguation_suffix(
     sem_ids_list: List[List[int]], codebook_size: int
 ) -> tuple[List[List[int]], Dict[str, int]]:
     """Append a deterministic within-bucket code so every catalog SID is unique."""
-    buckets: Dict[tuple, List[int]] = defaultdict(list)
-    for item_id, sem_ids in enumerate(sem_ids_list):
-        buckets[tuple(sem_ids)].append(item_id)
-
-    max_group = max((len(items) for items in buckets.values()), default=0)
-    if max_group > codebook_size:
-        raise ValueError(
-            "collision suffix exceeds codebook token range: "
-            f"max_group={max_group}, codebook_size={codebook_size}"
-        )
-
-    offsets: Dict[tuple, int] = defaultdict(int)
-    disambiguated = []
-    for sem_ids in sem_ids_list:
-        key = tuple(sem_ids)
-        suffix = offsets[key]
-        offsets[key] += 1
-        disambiguated.append(list(sem_ids) + [suffix])
-
-    collision_groups = sum(len(items) > 1 for items in buckets.values())
-    collision_items = sum(len(items) for items in buckets.values() if len(items) > 1)
-    return disambiguated, {
-        "raw_unique": len(buckets),
-        "collision_groups": collision_groups,
-        "collision_items": collision_items,
-        "max_group": max_group,
-    }
+    codes, stats = append_disambiguation_code(sem_ids_list, codebook_size)
+    return codes.tolist(), stats
 
 
 # Prompt templates for OneRec tasks (5 per task, simplified from LCRec)
@@ -104,7 +80,7 @@ ONEREC_PROMPT_TEMPLATES = {
 
 
 @gin.configurable
-class AmazonOneRecSFTDataset(Dataset):
+class AmazonOneRecSFTDataset(AmazonPromptDataset):
     """
     Amazon Dataset for OneRec SFT training.
 
@@ -126,7 +102,7 @@ class AmazonOneRecSFTDataset(Dataset):
         encoder_model_name: str = "./models_hub/sentence-t5-xl",
         rqvae_input_dim: int = 768,
         rqvae_embed_dim: int = 64,
-        rqvae_hidden_dims: List[int] = [512, 256, 128],
+        rqvae_hidden_dims: Sequence[int] = (512, 256, 128),
         rqvae_codebook_size: int = 256,
         rqvae_n_layers: int = 3,
         # RQ-KMeans config (used when tokenizer_type="rqkmeans")
@@ -140,6 +116,8 @@ class AmazonOneRecSFTDataset(Dataset):
         evaluation_protocol: str = "leave_one_out",
         temporal_train_ratio: float = 0.8,
         temporal_valid_ratio: float = 0.1,
+        eval_prompt_seed: int = 0,
+        eval_prompt_index: Optional[int] = None,
     ) -> None:
         self.root = root
         self.split = split.lower()
@@ -149,6 +127,9 @@ class AmazonOneRecSFTDataset(Dataset):
         self.evaluation_protocol = evaluation_protocol
         self.temporal_train_ratio = temporal_train_ratio
         self.temporal_valid_ratio = temporal_valid_ratio
+        self.eval_prompts = EvaluationPrompts(
+            tuple(ONEREC_PROMPT_TEMPLATES["sidsft"]), eval_prompt_seed, eval_prompt_index
+        )
 
         self.enabled_tasks: Set[str] = set(enabled_tasks or [
             "sidsft", "title2sid", "sid2title", "fusionseqrec"
@@ -187,7 +168,7 @@ class AmazonOneRecSFTDataset(Dataset):
             rqvae = RqVae(
                 input_dim=rqvae_input_dim,
                 embed_dim=rqvae_embed_dim,
-                hidden_dims=rqvae_hidden_dims,
+                hidden_dims=list(rqvae_hidden_dims),
                 codebook_size=rqvae_codebook_size,
                 codebook_kmeans_init=False,
                 codebook_normalize=False,
@@ -215,24 +196,15 @@ class AmazonOneRecSFTDataset(Dataset):
                 f"max_group={suffix_stats['max_group']}, final_unique=100%"
             )
 
+        self._read_interactions()
         self._load_item_metadata()
-        self._load_sequences()
-        self._generate_samples()
+        self._build_split()
 
     def _load_item_metadata(self) -> None:
         """Load item metadata for text generation."""
         config = DATASET_CONFIGS[self.split]
         meta_path = os.path.join(self.root, "raw", self.split, config["meta"])
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
-
-        # Build item mapping from reviews
-        item_id_mapping: Dict[str, int] = {}
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            if asin and asin not in item_id_mapping:
-                item_id_mapping[asin] = len(item_id_mapping)
-
-        # Load metadata
+        item_id_mapping = self.item_id_mapping
         self.item_titles: Dict[int, str] = {}
         for meta in parse_gzip_json(meta_path):
             asin = meta.get('asin')
@@ -248,171 +220,43 @@ class AmazonOneRecSFTDataset(Dataset):
 
         self.num_items = len(item_id_mapping)
 
-    def _load_sequences(self) -> None:
-        """Load user interaction sequences from reviews."""
-        config = DATASET_CONFIGS[self.split]
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
+    evaluation_task = "sidsft"
+    history_sep = HISTORY_SEP
+    add_prefix = ADD_PREFIX
 
-        user_sequences: Dict[str, List[tuple]] = {}
-        item_id_mapping: Dict[str, int] = {}
+    def _training_examples(self):
+        """OneRec groups tasks by transition, then adds bidirectional title alignment."""
+        tasks = [task for task in ("sidsft", "fusionseqrec") if task in self.enabled_tasks]
+        if tasks:
+            for seq in self.visible_sequences:
+                for i in range(1, len(seq)):
+                    history = seq[max(0, i - self.max_seq_len):i]
+                    for task in tasks:
+                        yield {"task": task, "history": history, "target": seq[i]}
 
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            user_id = review.get('reviewerID')
-            timestamp = review.get('unixReviewTime', 0)
-
-            if asin and user_id:
-                if asin not in item_id_mapping:
-                    item_id_mapping[asin] = len(item_id_mapping)
-
-                item_id = item_id_mapping[asin]
-                if user_id not in user_sequences:
-                    user_sequences[user_id] = []
-                user_sequences[user_id].append((timestamp, item_id))
-
-        selected, self.protocol_info = select_protocol_sequences(
-            user_sequences,
-            self.train_test_split,
-            protocol=self.evaluation_protocol,
-            min_seq_len=5,
-            temporal_train_ratio=self.temporal_train_ratio,
-            temporal_valid_ratio=self.temporal_valid_ratio,
-        )
-        self.user_ids = [uid for uid, _ in selected]
-        self.sequences = [[item_id for _, item_id in seq] for _, seq in selected]
-
-        print(f"Loaded {len(self.sequences)} user sequences for OneRec SFT "
-              f"(protocol={self.evaluation_protocol})")
-
-    def _generate_samples(self) -> None:
-        """Generate training/evaluation samples."""
-        # Fix random seed to ensure all DDP ranks generate identical samples.
-        # Without this, random.random() in fusionseqrec sampling produces different
-        # sample counts per rank, causing NCCL deadlock at epoch boundaries.
-        rng_state = random.getstate()
-        random.seed(42)
-
-        self.samples = []
-
-        if self.train_test_split == "train":
-            self._generate_train_samples()
-        else:
-            self._generate_eval_samples()
-
-        print(f"Generated {len(self.samples)} OneRec SFT samples for {self.train_test_split}")
-        task_counts = {}
-        for s in self.samples:
-            task_counts[s['task']] = task_counts.get(s['task'], 0) + 1
-        print(f"Task distribution: {task_counts}")
-
-        # Restore random state so downstream randomness (e.g. DataLoader shuffling) is unaffected
-        random.setstate(rng_state)
-
-    def _generate_train_samples(self) -> None:
-        """Generate training samples for all enabled tasks.
-
-        Sliding window: for each position i in user sequence, create a sample
-        with history[max(0, i-window):i] → target[i]. This generates N-1
-        samples per user (where N = sequence length), aligned with MiniOneRec.
-        """
-        window = self._max_seq_len  # sliding window size
-
-        for user_idx, full_seq in enumerate(self.sequences):
-            seq = full_seq[:-2]  # Leave last 2 for valid/test
-            if len(seq) < 2:
-                continue
-
-            # Sliding window: each position generates a sample
-            for i in range(1, len(seq)):
-                st = max(0, i - window)
-                history = seq[st:i]
-                target = seq[i]
-
-                if "sidsft" in self.enabled_tasks:
-                    self.samples.append({
-                        'task': 'sidsft',
-                        'history': history,
-                        'target': target,
-                    })
-
-                if "fusionseqrec" in self.enabled_tasks:
-                    self.samples.append({
-                        'task': 'fusionseqrec',
-                        'history': history,
-                        'target': target,
-                    })
-
-        # Item-based tasks (all items, bidirectional SID↔title alignment)
-        if "title2sid" in self.enabled_tasks:
-            for item_id in range(self.num_items):
-                if item_id < len(self.sem_ids_list):
-                    self.samples.append({
-                        'task': 'title2sid',
-                        'item_id': item_id,
-                    })
-
-        if "sid2title" in self.enabled_tasks:
-            for item_id in range(self.num_items):
-                if item_id < len(self.sem_ids_list):
-                    self.samples.append({
-                        'task': 'sid2title',
-                        'item_id': item_id,
-                    })
-
-    def _generate_eval_samples(self) -> None:
-        """Generate evaluation samples (sidsft only for fair comparison)."""
-        if self.train_test_split == "valid":
-            for full_seq in self.sequences:
-                seq = full_seq[:-1]
-                if len(seq) >= 2:
-                    history = seq[max(0, len(seq) - 1 - self._max_seq_len):-1]
-                    target = seq[-1]
-                    self.samples.append({
-                        'task': 'sidsft',
-                        'history': history,
-                        'target': target,
-                    })
-        else:  # test
-            for full_seq in self.sequences:
-                if len(full_seq) >= 2:
-                    history = full_seq[max(0, len(full_seq) - 1 - self._max_seq_len):-1]
-                    target = full_seq[-1]
-                    self.samples.append({
-                        'task': 'sidsft',
-                        'history': history,
-                        'target': target,
-                    })
-
-    def _sem_ids_to_tokens(self, sem_ids: List[int]) -> str:
-        """Convert semantic IDs to codebook token string."""
-        return "".join(f"<C{c}_{code}>" for c, code in enumerate(sem_ids))
-
-    def _history_to_tokens(self, history: List[int]) -> str:
-        """Convert history item IDs to token string."""
-        tokens = []
-        for idx, item_id in enumerate(history):
-            if item_id < len(self.sem_ids_list):
-                item_token = self._sem_ids_to_tokens(self.sem_ids_list[item_id])
-            else:
-                item_token = "<UNK>"
-            if ADD_PREFIX:
-                tokens.append(f"{idx + 1}. {item_token}")
-            else:
-                tokens.append(item_token)
-        return HISTORY_SEP.join(tokens)
+        for task in ("title2sid", "sid2title"):
+            if task in self.enabled_tasks:
+                for item in range(min(self.num_items, len(self.sem_ids_list))):
+                    yield {"task": task, "item_id": item}
 
     def _get_random_prompt(self, task: str) -> str:
         """Get a random prompt template for the task."""
         templates = ONEREC_PROMPT_TEMPLATES.get(task, ONEREC_PROMPT_TEMPLATES["sidsft"])
         return random.choice(templates)
 
-    def _format_sidsft(self, history: List[int], target: int) -> Dict[str, str]:
+    def _format_sidsft(
+        self, history: List[int], target: int, template_id: Optional[int] = None,
+    ) -> Dict[str, str]:
         """Format sidsft task."""
         history_str = self._history_to_tokens(history)
         target_tokens = self._sem_ids_to_tokens(
             self.sem_ids_list[target] if target < len(self.sem_ids_list) else [0] * self.n_codebooks
         )
-        instruction = self._get_random_prompt("sidsft").format(history=history_str)
+        prompt_template = (
+            self._get_random_prompt("sidsft") if template_id is None
+            else self.eval_prompts.templates[template_id]
+        )
+        instruction = prompt_template.format(history=history_str)
         prompt = SFT_PROMPT.format(instruction=instruction)
         return {"prompt": prompt, "response": target_tokens}
 
@@ -441,19 +285,13 @@ class AmazonOneRecSFTDataset(Dataset):
         prompt = SFT_PROMPT.format(instruction=instruction)
         return {"prompt": prompt, "response": target_title}
 
-    @property
-    def max_seq_len(self) -> int:
-        return self._max_seq_len
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         sample = self.samples[idx]
         task = sample['task']
 
         if task == 'sidsft':
-            formatted = self._format_sidsft(sample['history'], sample['target'])
+            template_id = None if self.train_test_split == "train" else sample["template_id"]
+            formatted = self._format_sidsft(sample['history'], sample['target'], template_id)
             target = sample['target']
             return {
                 'task': task,
@@ -497,7 +335,7 @@ class AmazonOneRecSFTDataset(Dataset):
 
 
 @gin.configurable
-class AmazonOneRecRLDataset(Dataset):
+class AmazonOneRecRLDataset(AmazonSequenceViews, Dataset):
     """
     Amazon Dataset for OneRec GRPO training.
 
@@ -520,7 +358,7 @@ class AmazonOneRecRLDataset(Dataset):
         encoder_model_name: str = "./models_hub/sentence-t5-xl",
         rqvae_input_dim: int = 768,
         rqvae_embed_dim: int = 64,
-        rqvae_hidden_dims: List[int] = [512, 256, 128],
+        rqvae_hidden_dims: Sequence[int] = (512, 256, 128),
         rqvae_codebook_size: int = 256,
         rqvae_n_layers: int = 3,
         # RQ-KMeans config (used when tokenizer_type="rqkmeans")
@@ -572,7 +410,7 @@ class AmazonOneRecRLDataset(Dataset):
             rqvae = RqVae(
                 input_dim=rqvae_input_dim,
                 embed_dim=rqvae_embed_dim,
-                hidden_dims=rqvae_hidden_dims,
+                hidden_dims=list(rqvae_hidden_dims),
                 codebook_size=rqvae_codebook_size,
                 codebook_kmeans_init=False,
                 codebook_normalize=False,
@@ -600,22 +438,15 @@ class AmazonOneRecRLDataset(Dataset):
                 f"max_group={suffix_stats['max_group']}, final_unique=100%"
             )
 
+        self._read_interactions()
         self._load_item_metadata()
-        self._load_sequences()
-        self._generate_rl_samples()
+        self._build_split()
 
     def _load_item_metadata(self) -> None:
         """Load item titles."""
         config = DATASET_CONFIGS[self.split]
         meta_path = os.path.join(self.root, "raw", self.split, config["meta"])
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
-
-        item_id_mapping: Dict[str, int] = {}
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            if asin and asin not in item_id_mapping:
-                item_id_mapping[asin] = len(item_id_mapping)
-
+        item_id_mapping = self.item_id_mapping
         self.item_titles: Dict[int, str] = {}
         for meta in parse_gzip_json(meta_path):
             asin = meta.get('asin')
@@ -629,41 +460,6 @@ class AmazonOneRecRLDataset(Dataset):
                 self.item_titles[i] = f"item_{i}"
 
         self.num_items = len(item_id_mapping)
-
-    def _load_sequences(self) -> None:
-        """Load user interaction sequences."""
-        config = DATASET_CONFIGS[self.split]
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
-
-        user_sequences: Dict[str, List[tuple]] = {}
-        item_id_mapping: Dict[str, int] = {}
-
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            user_id = review.get('reviewerID')
-            timestamp = review.get('unixReviewTime', 0)
-
-            if asin and user_id:
-                if asin not in item_id_mapping:
-                    item_id_mapping[asin] = len(item_id_mapping)
-
-                item_id = item_id_mapping[asin]
-                if user_id not in user_sequences:
-                    user_sequences[user_id] = []
-                user_sequences[user_id].append((timestamp, item_id))
-
-        selected, self.protocol_info = select_protocol_sequences(
-            user_sequences,
-            "train",
-            protocol=self.evaluation_protocol,
-            min_seq_len=5,
-            temporal_train_ratio=self.temporal_train_ratio,
-            temporal_valid_ratio=self.temporal_valid_ratio,
-        )
-        self.sequences = [[item_id for _, item_id in seq] for _, seq in selected]
-
-        print(f"Loaded {len(self.sequences)} user sequences for OneRec RL "
-              f"(protocol={self.evaluation_protocol})")
 
     def _sem_ids_to_tokens(self, sem_ids: List[int]) -> str:
         return "".join(f"<C{c}_{code}>" for c, code in enumerate(sem_ids))
@@ -686,19 +482,18 @@ class AmazonOneRecRLDataset(Dataset):
             tokens.append(f"{idx + 1}. {title}")
         return HISTORY_SEP.join(tokens)
 
+    def _generate_samples(self) -> None:
+        if self.train_test_split != "train":
+            raise ValueError("RL samples are defined for the training split only")
+        self._generate_rl_samples()
+
     def _generate_rl_samples(self) -> None:
         """Generate RL training samples."""
         self.samples = []
 
         # sidsft: SID history -> next SID
         if "sidsft" in self.rl_tasks:
-            for full_seq in self.sequences:
-                seq = full_seq[:-2]
-                if len(seq) < 2:
-                    continue
-                # Use last transition for RL (not sliding window)
-                history = seq[max(0, len(seq) - 1 - self._max_seq_len):-1]
-                target = seq[-1]
+            for _, history, target in self.last_transitions(self._max_seq_len):
                 instruction = random.choice(ONEREC_PROMPT_TEMPLATES["sidsft"]).format(
                     history=self._history_to_tokens(history)
                 )
@@ -725,12 +520,7 @@ class AmazonOneRecRLDataset(Dataset):
         # title_seqrec: title history -> next SID (cross-modal)
         if "title_seqrec" in self.rl_tasks:
             cross_modal_samples = []
-            for full_seq in self.sequences:
-                seq = full_seq[:-2]
-                if len(seq) < 2:
-                    continue
-                history = seq[max(0, len(seq) - 1 - self._max_seq_len):-1]
-                target = seq[-1]
+            for _, history, target in self.last_transitions(self._max_seq_len):
                 history_str = self._history_to_titles(history)
                 instruction = f"User has interacted with: {history_str}\nPredict the next item index:"
                 cross_modal_samples.append({

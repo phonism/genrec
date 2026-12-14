@@ -15,7 +15,7 @@ from transformers import (
 )
 from transformers import cache_utils
 from transformers.loss import loss_utils
-from typing import Union, Optional, Dict, List, Callable, Tuple, Sequence
+from typing import Union, Optional, Dict, Sequence
 
 
 class DynamicCache(cache_utils.DynamicCache):
@@ -593,3 +593,7 @@ class Query2Embedding(nn.Module):
             metrics[f"recall@{k}"] = recall_hits[k] / denominator
             metrics[f"ndcg@{k}"] = ndcg_sum[k] / denominator
         return metrics
+
+
+# Public model name retained for genrec.models.NoteLLM.
+NoteLLM = Query2Embedding

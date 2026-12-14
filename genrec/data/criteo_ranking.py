@@ -14,7 +14,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from genrec.models.rankmixer import ranking_feature_specs
+from genrec.core.data import FLOAT32_MAX_EXACT_INT, ranking_feature_specs
+from genrec.data.ranking_columns import ranking_column
 
 
 class CriteoRankingDataset(Dataset):
@@ -37,31 +38,30 @@ class CriteoRankingDataset(Dataset):
         self.label_name = labels[0]
         self.parquet_path = root / f"{phase}.parquet"
         columns = self.feature_names + [self.label_name]
-        parquet = pq.ParquetFile(self.parquet_path)
-        if max_rows is None:
-            table = parquet.read(columns=columns)
-        else:
-            batches, count = [], 0
-            for batch in parquet.iter_batches(batch_size=min(max_rows, 65536), columns=columns):
-                batches.append(batch)
-                count += batch.num_rows
-                if count >= max_rows:
-                    break
-            table = pa.Table.from_batches(batches).slice(0, max_rows)
+        for name, spec in self.feature_specs.items():
+            if spec["type"] == "categorical" and spec["vocab_size"] > FLOAT32_MAX_EXACT_INT:
+                raise ValueError(
+                    f"categorical feature {name} has vocab_size={spec['vocab_size']} > 2**24; "
+                    "use train.streaming=True (StreamingParquetRankingDataset) for exact int64 IDs"
+                )
+        with pq.ParquetFile(self.parquet_path) as parquet:
+            if parquet.metadata.num_rows == 0:
+                raise ValueError("empty CTR data")
+            if max_rows is None:
+                table = parquet.read(columns=columns)
+            else:
+                batches, count = [], 0
+                for batch in parquet.iter_batches(batch_size=min(max_rows, 65536), columns=columns):
+                    batches.append(batch)
+                    count += batch.num_rows
+                    if count >= max_rows:
+                        break
+                table = pa.Table.from_batches(batches).slice(0, max_rows)
         self.features = np.column_stack([
-            table[name].to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
-            for name in self.feature_names
+            ranking_column(table[name], name, spec).astype(np.float32, copy=False)
+            for name, spec in self.feature_specs.items()
         ])
-        self.labels = table[self.label_name].to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
-        if not len(self.labels) or not np.isfinite(self.features).all():
-            raise ValueError("empty or non-finite CTR features")
-        if not np.isin(self.labels, [0, 1]).all():
-            raise ValueError("CTR labels must be binary")
-        for i, (name, spec) in enumerate(self.feature_specs.items()):
-            if spec["type"] == "categorical":
-                values = self.features[:, i]
-                if (values < 0).any() or (values >= spec["vocab_size"]).any() or (values != np.floor(values)).any():
-                    raise ValueError(f"encoded IDs do not match training vocabulary for {name}")
+        self.labels = ranking_column(table[self.label_name], self.label_name)
         self.num_rows = len(self.labels)
 
     def __len__(self):
@@ -72,3 +72,25 @@ class CriteoRankingDataset(Dataset):
             "features": torch.from_numpy(self.features[index]),
             "labels": torch.tensor(self.labels[index]),
         }
+
+
+def ranking_dataset(data_folder, phase, *, streaming=False, batch_size=4096, max_rows=None,
+                    rank=0, world_size=1):
+    """Build a frozen-schema reader for any phase without opening other splits."""
+    if not streaming:
+        return CriteoRankingDataset(data_folder, phase, max_rows)
+    if phase not in {"train", "valid", "test"}:
+        raise ValueError("phase must be train, valid or test")
+    if batch_size < world_size or batch_size % world_size:
+        raise ValueError("streaming global batch size must be divisible by the number of ranks")
+    from genrec.data.streaming_ranking import StreamingParquetRankingDataset
+
+    root = Path(data_folder)
+    dataset = StreamingParquetRankingDataset(
+        root / f"{phase}.parquet", root / "feature_map.json",
+        batch_size=batch_size // world_size, max_rows=max_rows, rank=rank,
+        world_size=world_size, even_batches=world_size > 1,
+    )
+    if not dataset.num_rows:
+        raise ValueError("empty CTR data")
+    return dataset

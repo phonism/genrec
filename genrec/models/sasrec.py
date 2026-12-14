@@ -12,7 +12,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple
-import math
 
 
 class SASRec(nn.Module):
@@ -37,12 +36,16 @@ class SASRec(nn.Module):
         ffn_dim: int = 256,
         dropout: float = 0.2,
         loss_type: str = "bce",  # "bce" (original paper) or "ce" (cross-entropy)
+        legacy_padding: bool = False,
     ):
         super().__init__()
+        if loss_type not in {"ce", "bce"}:
+            raise ValueError(f"loss_type must be 'ce' or 'bce', got {loss_type!r}")
         self.num_items = num_items
         self.max_seq_len = max_seq_len
         self.embed_dim = embed_dim
         self.loss_type = loss_type
+        self.legacy_padding = legacy_padding
 
         # Embeddings: item 0 is padding (will be zeroed)
         self.item_embedding = nn.Embedding(num_items + 1, embed_dim, padding_idx=0)
@@ -80,7 +83,7 @@ class SASRec(nn.Module):
 
     def _encode(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Encode input sequence into hidden representations [B, L, D]."""
-        B, L = input_ids.shape
+        _, L = input_ids.shape
         device = input_ids.device
 
         mask = (input_ids != 0).unsqueeze(-1).float()
@@ -88,7 +91,9 @@ class SASRec(nn.Module):
         if self.loss_type != "bce":
             x = x * (self.embed_dim ** 0.5)
 
-        positions = torch.arange(L, device=device).unsqueeze(0).expand(B, L)
+        # Align the last event to the same position regardless of other users' lengths.
+        offset = 0 if self.legacy_padding else self.max_seq_len - L
+        positions = torch.arange(offset, offset + L, device=device)
         x = x + self.position_embedding(positions)
 
         x = self.emb_dropout(x)
@@ -106,7 +111,9 @@ class SASRec(nn.Module):
         input_ids: torch.Tensor,  # [B, L]
         targets: Optional[torch.Tensor] = None,  # [B, L]
         negatives: Optional[torch.Tensor] = None,  # [B, L] for BCE loss
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        *,
+        last_only: bool = False,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
         Forward pass.
 
@@ -116,49 +123,47 @@ class SASRec(nn.Module):
             negatives: Negative sample IDs [B, L], required when loss_type="bce"
 
         Returns:
-            logits: Prediction logits [B, L, num_items+1]
+            logits: [B, L, num_items+1], or [B, num_items+1] with last_only.
             loss: Training loss if targets provided, else None
         """
         hidden = self._encode(input_ids)  # [B, L, D]
 
+        if last_only:
+            if targets is not None:
+                raise ValueError("last_only is for inference without training targets")
+            return hidden[:, -1, :] @ self.item_embedding.weight.T, None
+
+        if targets is not None and self.loss_type == "bce":
+            if negatives is None:
+                raise ValueError("negatives required for BCE loss")
+            pos_emb = self.item_embedding(targets)    # [B, L, D]
+            neg_emb = self.item_embedding(negatives)  # [B, L, D]
+            pos_logits = (hidden * pos_emb).sum(dim=-1)  # [B, L]
+            neg_logits = (hidden * neg_emb).sum(dim=-1)  # [B, L]
+            valid_mask = (targets != 0).float()
+            pos_loss = F.binary_cross_entropy_with_logits(
+                pos_logits, torch.ones_like(pos_logits), reduction='none'
+            )
+            neg_loss = F.binary_cross_entropy_with_logits(
+                neg_logits, torch.zeros_like(neg_logits), reduction='none'
+            )
+            loss = ((pos_loss + neg_loss) * valid_mask).sum() / valid_mask.sum()
+            return None, loss
+
+        logits = hidden @ self.item_embedding.weight.T
         loss = None
         if targets is not None:
-            if self.loss_type == "bce":
-                assert negatives is not None, "negatives required for BCE loss"
-                pos_emb = self.item_embedding(targets)    # [B, L, D]
-                neg_emb = self.item_embedding(negatives)  # [B, L, D]
-                pos_logits = (hidden * pos_emb).sum(dim=-1)  # [B, L]
-                neg_logits = (hidden * neg_emb).sum(dim=-1)  # [B, L]
-
-                valid_mask = (targets != 0).float()
-                pos_loss = F.binary_cross_entropy_with_logits(
-                    pos_logits, torch.ones_like(pos_logits), reduction='none'
-                )
-                neg_loss = F.binary_cross_entropy_with_logits(
-                    neg_logits, torch.zeros_like(neg_logits), reduction='none'
-                )
-                loss = ((pos_loss + neg_loss) * valid_mask).sum() / valid_mask.sum()
-            else:
-                logits_all = hidden @ self.item_embedding.weight.T
-                loss = F.cross_entropy(
-                    logits_all.view(-1, self.num_items + 1),
-                    targets.view(-1),
-                    ignore_index=0,
-                )
-
-        # Full logits only when needed (evaluation or CE loss already computed)
-        if targets is not None and self.loss_type == "bce":
-            return None, loss
-        logits = hidden @ self.item_embedding.weight.T  # [B, L, num_items+1]
+            loss = F.cross_entropy(
+                logits.reshape(-1, self.num_items + 1), targets.reshape(-1), ignore_index=0,
+            )
         return logits, loss
 
     @torch.no_grad()
     def predict(self, input_ids: torch.Tensor, top_k: int = 10) -> torch.Tensor:
         """Predict top-k items for next item."""
-        logits, _ = self.forward(input_ids)
-        last_logits = logits[:, -1, :]
+        last_logits, _ = self.forward(input_ids, last_only=True)
         last_logits[:, 0] = float('-inf')  # Exclude padding
-        _, top_k_items = torch.topk(last_logits, top_k, dim=-1)
+        _, top_k_items = torch.topk(last_logits, min(top_k, self.num_items), dim=-1)
         return top_k_items
 
 

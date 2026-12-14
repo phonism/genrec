@@ -179,6 +179,10 @@ python genrec/trainers/tiger_trainer.py \
 
 ## checkpoint 与结果
 
+训练入口只支持单进程。配置 `train.eval_every_steps` 后按实际优化器更新次数验证，轮内可多次触发，末步不会重复验证。结果的 `config.step_schedule` 为 `optimizer_step`，汇总时与历史轮末检查的记录分组展示。
+
+将 `train.save_training_state_every_steps` 设为正数后，训练进度写入 `latest_training_state.pt`。恢复时将 `train.resume_from_checkpoint` 指向该文件。换目录续训时，先保留原来的 `best_model.pt`，直到新目录选出更优权重。
+
 - 最佳 item-level valid Recall@10 权重：`best_model.pt`（仅 model state dict）；
 - `results.json`：主 item metrics、seed、config、best epoch、`sid_resolution=most_popular_training_only`；
 - `sid_reference_metrics`：旧 SID-level 诊断，不能进入 headline 表格；

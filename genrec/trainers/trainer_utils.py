@@ -2,22 +2,24 @@
 Common utilities for trainers.
 Provides shared functionality to reduce code duplication across trainers.
 """
-import json
 import hashlib
+import json
 import os
 import random
 import re
 import subprocess
-import sys
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, Optional
 
 import numpy as np
 import torch
-import wandb
 from accelerate import Accelerator
-from accelerate.utils import InitProcessGroupKwargs
+from accelerate.utils import DataLoaderConfiguration, InitProcessGroupKwargs
+
+from genrec.core.engine import TrainConfig, atomic_torch_save
+
+# Keep the original import path available to external training scripts.
+TrainerConfig = TrainConfig
 
 
 def file_sha256(path: str) -> str:
@@ -29,47 +31,11 @@ def file_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-@dataclass
-class TrainerConfig:
-    """Common configuration for all trainers."""
-    # Training
-    epochs: int = 100
-    batch_size: int = 32
-    learning_rate: float = 1e-4
-    weight_decay: float = 0.01
-    gradient_accumulate_every: int = 1
-    num_warmup_steps: int = 500
-
-    # Paths
-    dataset_folder: str = "dataset/amazon"
-    save_dir_root: str = "out/"
-
-    # Accelerator
-    split_batches: bool = True
-    amp: bool = False
-    mixed_precision_type: str = "fp16"
-
-    # Wandb
-    wandb_logging: bool = False
-    wandb_project: str = "training"
-    wandb_run_name: Optional[str] = None
-    wandb_log_interval: int = 10
-
-    # Checkpointing
-    save_every_epoch: int = 10
-    eval_valid_every_epoch: int = 5
-    eval_test_every_epoch: int = 10
-    do_eval: bool = True
-    resume_from_checkpoint: Optional[str] = None
-
-
 def set_seed(seed: int, deterministic: bool = False) -> None:
     """Seed Python / NumPy / PyTorch RNGs for reproducible training.
 
-    Data-layer seeds (e.g. `random.seed(42)` inside dataset __init__) run before
-    this call and stay deterministic across seeds — that protects train/test
-    splits. Anything after this call (model init, dropout, shuffle, negative
-    sampling at __getitem__ time) varies with `seed`.
+    Call before constructing the model and loaders. Dataset-specific sampling
+    that must be independent of the run seed should use a local generator.
 
     Args:
         seed: Random seed.
@@ -170,6 +136,8 @@ def setup_accelerator(
     gradient_accumulate_every: int = 1,
     amp: bool = False,
     mixed_precision_type: str = "fp16",
+    *,
+    step_scheduler_with_optimizer: bool = True,
 ) -> Accelerator:
     """
     Setup and return an Accelerator instance.
@@ -179,6 +147,8 @@ def setup_accelerator(
         gradient_accumulate_every: Gradient accumulation steps
         amp: Whether to use automatic mixed precision
         mixed_precision_type: Type of mixed precision ("fp16" or "bf16")
+        step_scheduler_with_optimizer: Disable for manually stepped schedules
+            computed from an already sharded loader, to avoid scaling by world size twice.
 
     Returns:
         Configured Accelerator instance
@@ -190,7 +160,8 @@ def setup_accelerator(
     # (see memory: onerec-sft-nccl-crash). 30 min gives ample slack with no downside.
     nccl_kwargs = InitProcessGroupKwargs(timeout=timedelta(minutes=30))
     return Accelerator(
-        split_batches=split_batches,
+        dataloader_config=DataLoaderConfiguration(split_batches=split_batches),
+        step_scheduler_with_optimizer=step_scheduler_with_optimizer,
         gradient_accumulation_steps=gradient_accumulate_every,
         mixed_precision=mixed_precision_type if amp else "no",
         kwargs_handlers=[nccl_kwargs],
@@ -213,6 +184,8 @@ def setup_wandb(
         step_metrics: Dict mapping metric prefix to step metric name
                      e.g., {"train/*": "global_step", "eval/*": "epoch"}
     """
+    import wandb
+
     wandb.login()
     wandb.init(
         project=project,
@@ -265,7 +238,7 @@ def save_checkpoint(
     if extra is not None:
         state.update(extra)
 
-    torch.save(state, path)
+    atomic_torch_save(state, path)
 
     if logger:
         logger.info(f"Saved checkpoint to {path}")

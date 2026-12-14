@@ -9,11 +9,11 @@ Key differences from RQ-VAE:
     - Much faster to fit (minutes vs hours of training)
     - Larger codebook (8192 vs 256) compensates for simpler quantization
 """
-import numpy as np
-import torch
 from collections import Counter
 from typing import List, NamedTuple
-from sklearn.cluster import KMeans, MiniBatchKMeans
+
+import numpy as np
+import torch
 
 
 class RqKmeansOutput(NamedTuple):
@@ -74,6 +74,8 @@ class RqKmeans:
         Returns:
             self
         """
+        from sklearn.cluster import KMeans, MiniBatchKMeans
+
         self.centroids = []
         residual = embeddings.copy()
         N = len(embeddings)

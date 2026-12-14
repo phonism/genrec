@@ -1,9 +1,8 @@
 """Shared sequence-splitting protocols for recommendation evaluation."""
 
-from dataclasses import dataclass
 import math
-from typing import Dict, List, Sequence, Tuple
-
+from dataclasses import dataclass, replace
+from typing import List, Mapping, Sequence, Tuple
 
 TimedInteraction = Tuple[int, int]  # (timestamp, item_id)
 TimedUserSequence = Tuple[str, List[TimedInteraction]]
@@ -25,108 +24,101 @@ def _quantile_cutoff(sorted_values: Sequence[int], fraction: float) -> int:
     return int(sorted_values[index])
 
 
+@dataclass(frozen=True)
+class ProtocolSequences:
+    """Chronological events and cutoffs shared by all splits of a dataset.
+
+    Keep single-event training prefixes for popularity counts even when
+    they cannot produce a supervised next-item pair.
+    """
+
+    users: List[TimedUserSequence]
+    info: ProtocolInfo
+
+    def prefixes(self, split: str) -> List[TimedUserSequence]:
+        """Return true events ending in the last available training item or held-out target."""
+        if split not in {"train", "valid", "test"}:
+            raise ValueError(f"unknown data split: {split}")
+        if self.info.protocol == "leave_one_out":
+            end = {"train": -2, "valid": -1, "test": None}[split]
+            return [(uid, seq[:end]) for uid, seq in self.users]
+
+        train_cut, valid_cut = self.info.train_cutoff, self.info.valid_cutoff
+        selected = []
+        for uid, events in self.users:
+            if split == "train":
+                prefix = [event for event in events if event[0] <= train_cut]
+                if prefix:
+                    selected.append((uid, prefix))
+                continue
+            cutoff = train_cut if split == "valid" else valid_cut
+            index = next((i for i, (ts, _) in enumerate(events) if ts > cutoff), None)
+            if index is None or index == 0:
+                continue
+            if split == "valid" and events[index][0] > valid_cut:
+                continue
+            selected.append((uid, events[:index + 1]))
+        return selected
+
+    def split_info(self, count: int) -> ProtocolInfo:
+        return replace(self.info, users_after=count)
+
+    def legacy_split(self, split: str) -> Tuple[List[TimedUserSequence], ProtocolInfo]:
+        """Compatibility for adapters that still slice off two/one trailing events."""
+        if split not in {"train", "valid", "test"}:
+            raise ValueError(f"unknown data split: {split}")
+        if self.info.protocol == "leave_one_out":
+            return self.users, self.info
+        selected = self.prefixes(split)
+        if not selected:
+            raise ValueError(f"global_temporal produced no usable {split} user sequences")
+        pad = {"train": 2, "valid": 1, "test": 0}[split]
+        if pad:
+            selected = [(uid, seq + [seq[-1]] * pad) for uid, seq in selected]
+        return selected, self.split_info(len(selected))
+
+
+def prepare_protocol_sequences(
+    user_sequences: Mapping[str, Sequence[TimedInteraction]],
+    protocol: str = "leave_one_out",
+    min_seq_len: int = 5,
+    temporal_train_ratio: float = 0.8,
+    temporal_valid_ratio: float = 0.1,
+) -> ProtocolSequences:
+    """Filter and sort once, before computing temporal cutoffs."""
+    if protocol not in {"leave_one_out", "global_temporal"}:
+        raise ValueError(f"unknown evaluation protocol: {protocol}; use leave_one_out or global_temporal")
+    if not 0 < temporal_train_ratio < 1 or not 0 < temporal_valid_ratio < 1:
+        raise ValueError("temporal ratios must lie strictly between 0 and 1")
+    if temporal_train_ratio + temporal_valid_ratio >= 1:
+        raise ValueError("train + valid temporal ratios must leave a non-empty test fraction")
+
+    users = [
+        (uid, sorted(events, key=lambda event: event[0]))
+        for uid, events in user_sequences.items() if len(events) >= min_seq_len
+    ]
+    info = ProtocolInfo(protocol=protocol, users_before=len(users), users_after=len(users))
+    if protocol == "global_temporal":
+        timestamps = sorted(ts for _, events in users for ts, _ in events)
+        train_cutoff = _quantile_cutoff(timestamps, temporal_train_ratio)
+        valid_cutoff = _quantile_cutoff(timestamps, temporal_train_ratio + temporal_valid_ratio)
+        if valid_cutoff <= train_cutoff:
+            raise ValueError("global_temporal cutoffs collapsed to the same timestamp")
+        if timestamps[-1] <= valid_cutoff:
+            raise ValueError("global_temporal split produced no test-time interactions")
+        info = replace(info, train_cutoff=train_cutoff, valid_cutoff=valid_cutoff)
+    return ProtocolSequences(users, info)
+
+
 def select_protocol_sequences(
-    user_sequences: Dict[str, List[TimedInteraction]],
+    user_sequences: Mapping[str, Sequence[TimedInteraction]],
     split: str,
     protocol: str = "leave_one_out",
     min_seq_len: int = 5,
     temporal_train_ratio: float = 0.8,
     temporal_valid_ratio: float = 0.1,
 ) -> Tuple[List[TimedUserSequence], ProtocolInfo]:
-    """Return sequences shaped for the repository's existing sample builders.
-
-    ``leave_one_out`` returns the sorted sequences unchanged.  For
-    ``global_temporal``, global timestamp cutoffs are computed after the same
-    user-length filtering used by the model datasets:
-
-    - train: all interactions through the train cutoff;
-    - valid: the first interaction in the validation window;
-    - test: the first interaction after the validation cutoff.
-
-    The returned sequences contain small trailing placeholders so existing LOO
-    builders (which remove the last two/one elements) consume the desired
-    prefix and target without duplicating protocol logic across every model.
-    Placeholders are copies of an existing interaction and are always removed
-    before a sample is emitted.
-    """
-    if split not in {"train", "valid", "test"}:
-        raise ValueError(f"unknown data split: {split}")
-    if protocol not in {"leave_one_out", "global_temporal"}:
-        raise ValueError(
-            f"unknown evaluation protocol: {protocol}; use leave_one_out or global_temporal"
-        )
-    if not 0 < temporal_train_ratio < 1:
-        raise ValueError("temporal_train_ratio must be between 0 and 1")
-    if not 0 < temporal_valid_ratio < 1:
-        raise ValueError("temporal_valid_ratio must be between 0 and 1")
-    if temporal_train_ratio + temporal_valid_ratio >= 1:
-        raise ValueError("train + valid temporal ratios must leave a non-empty test fraction")
-
-    filtered: List[TimedUserSequence] = []
-    for user_id, interactions in user_sequences.items():
-        ordered = sorted(interactions, key=lambda x: x[0])
-        if len(ordered) >= min_seq_len:
-            filtered.append((user_id, ordered))
-
-    if protocol == "leave_one_out":
-        return filtered, ProtocolInfo(
-            protocol=protocol,
-            users_before=len(filtered),
-            users_after=len(filtered),
-        )
-
-    timestamps = sorted(ts for _, seq in filtered for ts, _ in seq)
-    train_cutoff = _quantile_cutoff(timestamps, temporal_train_ratio)
-    valid_cutoff = _quantile_cutoff(
-        timestamps, temporal_train_ratio + temporal_valid_ratio
-    )
-    if valid_cutoff <= train_cutoff:
-        raise ValueError(
-            "global_temporal cutoffs collapse to the same timestamp; use data "
-            "with finer timestamps or different split ratios"
-        )
-    if timestamps[-1] <= valid_cutoff:
-        raise ValueError("global_temporal split produced no test-time interactions")
-
-    selected: List[TimedUserSequence] = []
-    for user_id, interactions in filtered:
-        if split == "train":
-            prefix = [event for event in interactions if event[0] <= train_cutoff]
-            if prefix:
-                # Existing train builders strip two held-out positions.
-                selected.append((user_id, prefix + [prefix[-1], prefix[-1]]))
-            continue
-
-        if split == "valid":
-            target_index = next(
-                (
-                    idx for idx, (ts, _) in enumerate(interactions)
-                    if train_cutoff < ts <= valid_cutoff
-                ),
-                None,
-            )
-            if target_index is not None and target_index > 0:
-                target = interactions[target_index]
-                # Existing valid builders strip one test placeholder.
-                selected.append((user_id, interactions[:target_index] + [target, target]))
-            continue
-
-        target_index = next(
-            (idx for idx, (ts, _) in enumerate(interactions) if ts > valid_cutoff),
-            None,
-        )
-        if target_index is not None and target_index > 0:
-            selected.append((user_id, interactions[:target_index + 1]))
-
-    if not selected:
-        raise ValueError(
-            f"global_temporal produced no usable {split} user sequences"
-        )
-
-    return selected, ProtocolInfo(
-        protocol=protocol,
-        train_cutoff=train_cutoff,
-        valid_cutoff=valid_cutoff,
-        users_before=len(filtered),
-        users_after=len(selected),
-    )
+    """Compatibility entry point for legacy leave-one-out sample builders."""
+    return prepare_protocol_sequences(
+        user_sequences, protocol, min_seq_len, temporal_train_ratio, temporal_valid_ratio
+    ).legacy_split(split)

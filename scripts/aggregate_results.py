@@ -2,7 +2,7 @@
 Aggregate results.json files into a benchmark table.
 
 Walks the search roots, loads every results.json, groups runs by
-(model, split, evaluation protocol, evaluation level), and reports mean +/-
+(model, split, evaluation protocol, evaluation level, training variant), and reports mean +/-
 std across seeds for each metric.  This prevents legacy SID-level results from
 being averaged together with honest item-level runs.
 
@@ -46,7 +46,7 @@ def load_results(paths: List[str]) -> List[dict]:
     return out
 
 
-GroupKey = Tuple[str, str, str, str]
+GroupKey = Tuple[str, str, str, str, str]
 
 
 def group(records: List[dict]) -> Dict[GroupKey, List[dict]]:
@@ -56,10 +56,20 @@ def group(records: List[dict]) -> Dict[GroupKey, List[dict]]:
         extra = r.get("extra", {})
         protocol = config.get("evaluation_protocol", "unspecified")
         evaluation_level = extra.get("evaluation_level", "unspecified")
-        key = (
-            r.get("model", "?"), r.get("split", "?"),
-            protocol, evaluation_level,
-        )
+        model = r.get("model", "?")
+        variant = config.get("training_order", "-")
+        if model in {"sasrec", "hstu"}:
+            supervision = config.get("sequence_supervision", "legacy_padding")
+            objective = config.get("loss_type", extra.get("loss_type", "unspecified"))
+            variant = f"{supervision}/{objective}"
+        elif model == "tiger" and config.get("eval_every_steps"):
+            variant = config.get("step_schedule", "epoch_boundary")
+        if model in {"lcrec", "onerec_sft", "onerec_grpo"}:
+            prompts = config.get("eval_prompts")
+            variant = "unrecorded_prompts" if prompts is None else (
+                f'{prompts["policy"]}/{prompts["sha256"]}'
+            )
+        key = model, r.get("split", "?"), protocol, evaluation_level, variant
         g[key].append(r)
     return g
 
@@ -99,13 +109,13 @@ def format_cell(values: List[float]) -> str:
 
 
 def render_md(groups, metrics: List[str]) -> str:
-    header = ["model", "split", "protocol", "level", "n"] + metrics
+    header = ["model", "split", "protocol", "level", "variant", "n"] + metrics
     sep = ["---"] * len(header)
     rows = [header, sep]
-    for (model, split, protocol, level), runs in sorted(groups.items()):
+    for (model, split, protocol, level, variant), runs in sorted(groups.items()):
         seeds = sorted({r.get("seed") for r in runs})
         n_str = f"{len(runs)} ({','.join(str(s) for s in seeds)})"
-        row = [model, split, protocol, level, n_str]
+        row = [model, split, protocol, level, variant, n_str]
         for m in metrics:
             vals = [r["metrics"].get(m) for r in runs
                     if isinstance(r.get("metrics", {}).get(m), (int, float))]
@@ -115,11 +125,11 @@ def render_md(groups, metrics: List[str]) -> str:
 
 
 def render_csv(groups, metrics: List[str]) -> str:
-    lines = ["model,split,protocol,level,seed,git_sha," + ",".join(metrics)]
-    for (model, split, protocol, level), runs in sorted(groups.items()):
+    lines = ["model,split,protocol,level,variant,seed,git_sha," + ",".join(metrics)]
+    for (model, split, protocol, level, variant), runs in sorted(groups.items()):
         for r in runs:
             cells = [
-                model, split, protocol, level,
+                model, split, protocol, level, variant,
                 str(r.get("seed", "")), r.get("git_sha", ""),
             ]
             for m in metrics:

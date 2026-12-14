@@ -2,23 +2,24 @@
 Amazon Reviews Dataset for RQVAE training.
 Supports automatic download and processing of Amazon Review 2014 5-core data.
 """
-import gzip
 import fcntl
 import hashlib
-import json
 import logging
 import os
 import urllib.request
+from collections.abc import Sequence
+from typing import Dict, List
+
+import gin
 import numpy as np
 import pandas as pd
 import torch
-import gin
-
 from torch.utils.data import Dataset
-from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
-from genrec.data.evaluation_protocol import select_protocol_sequences
-from typing import Dict, List, Optional
+
+from genrec.core.tokenizer import append_disambiguation_code
+from genrec.data.amazon_records import DATASET_CONFIGS, parse_gzip_json
+from genrec.data.amazon_sequences import AmazonSequenceViews
 
 logger = logging.getLogger(__name__)
 
@@ -58,39 +59,6 @@ def stable_hash_bucket(value: str, num_buckets: int) -> int:
 # Amazon Review 2014 download URLs
 AMAZON_REVIEW_BASE_URL = "https://snap.stanford.edu/data/amazon/productGraph/categoryFiles"
 
-DATASET_CONFIGS = {
-    # Amazon 2014 datasets
-    "beauty": {
-        "reviews": "reviews_Beauty_5.json.gz",
-        "meta": "meta_Beauty.json.gz",
-    },
-    "sports": {
-        "reviews": "reviews_Sports_and_Outdoors_5.json.gz",
-        "meta": "meta_Sports_and_Outdoors.json.gz",
-    },
-    "toys": {
-        "reviews": "reviews_Toys_and_Games_5.json.gz",
-        "meta": "meta_Toys_and_Games.json.gz",
-    },
-    "clothing": {
-        "reviews": "reviews_Clothing_Shoes_and_Jewelry_5.json.gz",
-        "meta": "meta_Clothing_Shoes_and_Jewelry.json.gz",
-    },
-    "home": {
-        "reviews": "reviews_Home_and_Kitchen_5.json.gz",
-        "meta": "meta_Home_and_Kitchen.json.gz",
-    },
-    # Amazon 2023 datasets (processed by genrec.data.amazon2023)
-    "books": {
-        "reviews": "reviews_Books_5.json.gz",
-        "meta": "meta_Books.json.gz",
-    },
-    "arts_crafts_and_sewing": {
-        "reviews": "reviews_Arts_Crafts_and_Sewing_5.json.gz",
-        "meta": "meta_Arts_Crafts_and_Sewing.json.gz",
-    },
-}
-
 
 def download_file(url: str, dest_path: str) -> None:
     """Download file with progress bar."""
@@ -113,20 +81,6 @@ def download_file(url: str, dest_path: str) -> None:
                     pbar.update(len(chunk))
 
     logger.info(f"Downloaded: {dest_path}")
-
-
-def parse_gzip_json(path: str):
-    """Parse gzipped JSON file line by line."""
-    with gzip.open(path, 'rt', encoding='utf-8') as g:
-        for line in g:
-            try:
-                yield json.loads(line.strip())
-            except json.JSONDecodeError:
-                # Handle malformed lines
-                try:
-                    yield eval(line.strip())
-                except:
-                    continue
 
 
 @gin.configurable
@@ -268,6 +222,8 @@ class AmazonItemDataset(Dataset):
 
         # Generate embeddings (batch encode for efficiency with large models)
         logger.info(f"Generating embeddings with {self.encoder_model_name}...")
+        from sentence_transformers import SentenceTransformer
+
         model = SentenceTransformer(self.encoder_model_name)
 
         sorted_ids = sorted(item_info.keys())
@@ -352,7 +308,7 @@ class AmazonItemDataset(Dataset):
 
 
 @gin.configurable
-class AmazonSeqDataset(Dataset):
+class AmazonSeqDataset(AmazonSequenceViews, Dataset):
     """
     Amazon Sequence Dataset for TIGER training.
 
@@ -384,7 +340,7 @@ class AmazonSeqDataset(Dataset):
         # RQVAE config - should match pretrained model
         rqvae_input_dim: int = 768,
         rqvae_embed_dim: int = 32,
-        rqvae_hidden_dims: List[int] = [512, 256, 128, 64],
+        rqvae_hidden_dims: Sequence[int] = (512, 256, 128, 64),
         rqvae_codebook_size: int = 256,
         rqvae_n_layers: int = 3,
         rqvae_mlp_activation: str = "silu",
@@ -431,7 +387,7 @@ class AmazonSeqDataset(Dataset):
         rqvae = RqVae(
             input_dim=rqvae_input_dim,
             embed_dim=rqvae_embed_dim,
-            hidden_dims=rqvae_hidden_dims,
+            hidden_dims=list(rqvae_hidden_dims),
             codebook_size=rqvae_codebook_size,
             codebook_kmeans_init=False,
             codebook_normalize=False,
@@ -487,152 +443,29 @@ class AmazonSeqDataset(Dataset):
             self.sem_ids_list = self._add_disambiguation_suffix(self.sem_ids_list)
 
         # Load user sequences and generate samples
-        self._load_sequences()
-        self._generate_samples()
+        self._read_interactions()
+        self._build_split()
 
     def _add_disambiguation_suffix(self, sem_ids_list: List[List[int]]) -> List[List[int]]:
-        """Add 4th code to disambiguate items with identical semantic IDs.
-
-        For items with the same 3-code semantic ID, append an incremental suffix:
-        - Item A: [23, 45, 67] → [23, 45, 67, 0]
-        - Item B: [23, 45, 67] → [23, 45, 67, 1]  # collision, increment
-        """
-        from collections import defaultdict
-
-        # Group items by their 3-code semantic ID
-        code_to_items = defaultdict(list)
-        for item_id, codes in enumerate(sem_ids_list):
-            key = tuple(codes)
-            code_to_items[key].append(item_id)
-
-        # Count collisions for logging
-        collision_count = sum(1 for items in code_to_items.values() if len(items) > 1)
-        collision_items = sum(len(items) for items in code_to_items.values() if len(items) > 1)
-        max_collision = max(len(items) for items in code_to_items.values())
-
-        if max_collision > self.rqvae_codebook_size:
-            raise ValueError(
-                "collision suffix exceeds the configured codebook token range: "
-                f"max_group={max_collision}, codebook_size={self.rqvae_codebook_size}"
-            )
-
-        logger.info(f"Semantic ID collisions: {collision_count} groups, {collision_items} items affected, max group size: {max_collision}")
-
-        # Assign disambiguation suffix
-        new_sem_ids = []
-        for item_id, codes in enumerate(sem_ids_list):
-            key = tuple(codes)
-            items_with_same_code = code_to_items[key]
-            suffix = items_with_same_code.index(item_id)
-            new_sem_ids.append(list(codes) + [suffix])
-
-        return new_sem_ids
-
-    def _load_sequences(self) -> None:
-        """Load user interaction sequences from reviews."""
-        config = DATASET_CONFIGS[self.split]
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
-
-        # Build user sequences sorted by timestamp
-        user_sequences: Dict[str, List[tuple]] = {}
-        item_id_mapping: Dict[str, int] = {}
-
-        logger.info("Loading user sequences...")
-        for review in tqdm(parse_gzip_json(reviews_path), desc="Processing reviews"):
-            asin = review.get('asin')
-            user_id = review.get('reviewerID')
-            timestamp = review.get('unixReviewTime', 0)
-
-            if asin and user_id:
-                if asin not in item_id_mapping:
-                    item_id_mapping[asin] = len(item_id_mapping)
-
-                item_id = item_id_mapping[asin]
-                if user_id not in user_sequences:
-                    user_sequences[user_id] = []
-                user_sequences[user_id].append((timestamp, item_id))
-
-        selected, self.protocol_info = select_protocol_sequences(
-            user_sequences,
-            self.train_test_split,
-            protocol=self.evaluation_protocol,
-            min_seq_len=5,
-            temporal_train_ratio=self.temporal_train_ratio,
-            temporal_valid_ratio=self.temporal_valid_ratio,
-        )
-        self.user_ids = [uid for uid, _ in selected]
-        self.sequences = [[item_id for _, item_id in seq] for _, seq in selected]
-
-        logger.info(
-            f"Loaded {len(self.sequences)} user sequences "
-            f"(protocol={self.evaluation_protocol})"
-        )
+        """Use the same stable, bounded collision ordinals as OneRec."""
+        codes, stats = append_disambiguation_code(sem_ids_list, self.rqvae_codebook_size)
+        logger.info("Semantic ID collision statistics: %s", stats)
+        return codes.tolist()
 
     def _generate_samples(self) -> None:
-        """Generate training/evaluation samples.
-
-        Training: Sliding window strategy (same as reference)
-        - For sequence [i1, i2, i3, i4, i5], generate:
-          - history=[i1], target=i2
-          - history=[i1,i2], target=i3
-          - history=[i1,i2,i3], target=i4
-          - history=[i1,i2,i3,i4], target=i5
-        - Exclude last 2 items for leave-one-out eval
-
-        Valid/Test: Single sample per user
-        - Valid: history=seq[:-2], target=seq[-2]
-        - Test: history=seq[:-1], target=seq[-1]
-        """
+        """TIGER trains on every transition and evaluates one held-out target per user."""
         self.samples = []
-
-        if self.train_test_split == "train":
-            # Sliding window for training
-            for user_idx, full_seq in enumerate(tqdm(self.sequences, desc="Generating train samples")):
-                user_id = stable_hash_bucket(
-                    self.user_ids[user_idx], self.user_hash_buckets
-                )
-                # Exclude last 2 items (for valid and test)
-                seq = full_seq[:-2]
-                # Generate sliding window samples
-                for i in range(1, len(seq)):
-                    history_items = seq[:i]
-                    target_item = seq[i]
-                    self.samples.append({
-                        'user_id': user_id,
-                        'history': history_items,
-                        'target': target_item,
-                    })
-        elif self.train_test_split == "valid":
-            # Valid: exclude last 1 item (test target)
-            for user_idx, full_seq in enumerate(self.sequences):
-                user_id = stable_hash_bucket(
-                    self.user_ids[user_idx], self.user_hash_buckets
-                )
-                seq = full_seq[:-1]
+        for uid, seq in zip(self.user_ids, self.visible_sequences):
+            user_id = stable_hash_bucket(uid, self.user_hash_buckets)
+            first = 1 if self.train_test_split == "train" else max(1, len(seq) - 1)
+            for i in range(first, len(seq)):
                 self.samples.append({
-                    'user_id': user_id,
-                    'history': seq[:-1],  # All except target
-                    'target': seq[-1],    # Second to last of full_seq
-                })
-        else:  # test
-            # Test: use full sequence
-            for user_idx, full_seq in enumerate(self.sequences):
-                user_id = stable_hash_bucket(
-                    self.user_ids[user_idx], self.user_hash_buckets
-                )
-                self.samples.append({
-                    'user_id': user_id,
-                    'history': full_seq[:-1],  # All except last
-                    'target': full_seq[-1],    # Last item
+                    "user_id": user_id,
+                    "history": seq[max(0, i - self._max_seq_len):i],
+                    "target": seq[i],
                 })
 
         logger.info(f"Generated {len(self.samples)} samples for {self.train_test_split}")
-
-    def _truncate_history(self, history: List[int]) -> List[int]:
-        """Truncate history to max_seq_len (take last N items)."""
-        if len(history) > self._max_seq_len:
-            return history[-self._max_seq_len:]
-        return history
 
     @property
     def max_seq_len(self) -> int:
@@ -646,7 +479,7 @@ class AmazonSeqDataset(Dataset):
 
         sample = self.samples[idx]
         user_id = sample['user_id']
-        history_items = self._truncate_history(sample['history'])
+        history_items = sample['history']
         target_item = sample['target']
 
         # Convert to semantic IDs

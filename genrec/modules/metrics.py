@@ -1,10 +1,15 @@
 """
 Evaluation metrics for recommendation.
 """
-import torch
-import math
-from collections import Counter, defaultdict
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from __future__ import annotations
+
+from collections import Counter
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+from genrec.core.evaluation import TopKEvaluator
+
+if TYPE_CHECKING:
+    import torch
 
 
 class SemanticIdItemMapper:
@@ -26,33 +31,85 @@ class SemanticIdItemMapper:
         item_popularity: Optional[Union[Mapping[int, int], Sequence[int]]] = None,
         padding_item_id: int = -1,
     ) -> None:
-        self.padding_item_id = padding_item_id
-        self.num_items = len(semantic_ids)
-
+        self.padding_item_id = int(padding_item_id)
         if item_popularity is None:
-            popularity = defaultdict(int)
-        elif isinstance(item_popularity, Mapping):
-            popularity = defaultdict(int, item_popularity)
-        else:
-            popularity = defaultdict(
-                int, {item_id: int(count) for item_id, count in enumerate(item_popularity)}
-            )
+            item_popularity = {}
+        elif not isinstance(item_popularity, Mapping):
+            item_popularity = dict(enumerate(item_popularity))
 
-        buckets: Dict[Tuple[int, ...], List[int]] = defaultdict(list)
-        for item_id, sid in enumerate(semantic_ids):
-            buckets[tuple(int(code) for code in sid)].append(item_id)
-
+        self._item_sids: Dict[int, Tuple[int, ...]] = {}
+        self._popularity: Dict[int, int] = {}
+        self._buckets: Dict[Tuple[int, ...], List[int]] = {}
         self.sid_to_item: Dict[Tuple[int, ...], int] = {}
-        for sid, item_ids in buckets.items():
-            self.sid_to_item[sid] = min(
-                item_ids, key=lambda item_id: (-popularity[item_id], item_id)
-            )
+        for item_id, codes in enumerate(semantic_ids):
+            sid = tuple(int(code) for code in codes)
+            self._item_sids[item_id] = sid
+            self._popularity[item_id] = int(item_popularity.get(item_id, 0))
+            self._buckets.setdefault(sid, []).append(item_id)
+        for sid in self._buckets:
+            self._refresh(sid)
 
-        self.num_unique_sids = len(buckets)
-        self.num_collision_items = sum(
-            len(item_ids) for item_ids in buckets.values() if len(item_ids) > 1
+    @property
+    def num_items(self):
+        return len(self._item_sids)
+
+    @property
+    def num_unique_sids(self):
+        return len(self._buckets)
+
+    @property
+    def num_collision_items(self):
+        return sum(len(items) for items in self._buckets.values() if len(items) > 1)
+
+    @property
+    def max_collision_group(self):
+        return max(map(len, self._buckets.values()), default=0)
+
+    def _refresh(self, sid):
+        self.sid_to_item[sid] = min(
+            self._buckets[sid], key=lambda item_id: (-self._popularity[item_id], item_id)
         )
-        self.max_collision_group = max((len(v) for v in buckets.values()), default=0)
+
+    def semantic_id(self, item_id: int) -> Optional[Tuple[int, ...]]:
+        return self._item_sids.get(int(item_id))
+
+    def bucket_sizes(self):
+        """Iterate over all catalog paths with their multiplicities."""
+        return ((sid, len(items)) for sid, items in self._buckets.items())
+
+    def register_item(self, item_id: int, semantic_id: Sequence[int], popularity: int = 0) -> None:
+        item_id, popularity = int(item_id), int(popularity)
+        sid = tuple(int(code) for code in semantic_id)
+        if item_id == self.padding_item_id or not sid or popularity < 0:
+            raise ValueError("invalid item ID, semantic ID or popularity")
+        if self._item_sids.get(item_id) != sid:
+            self.remove_item(item_id)
+            self._item_sids[item_id] = sid
+            self._buckets.setdefault(sid, []).append(item_id)
+        self._popularity[item_id] = popularity
+        self._refresh(sid)
+
+    def remove_item(self, item_id: int) -> bool:
+        item_id = int(item_id)
+        sid = self._item_sids.pop(item_id, None)
+        if sid is None:
+            return False
+        del self._popularity[item_id]
+        bucket = self._buckets[sid]
+        bucket.remove(item_id)
+        if bucket:
+            self._refresh(sid)
+        else:
+            del self._buckets[sid]
+            del self.sid_to_item[sid]
+        return True
+
+    @classmethod
+    def from_dataset(cls, dataset) -> "SemanticIdItemMapper":
+        """Prefer explicit training prefixes, with a fallback for legacy dataset factories."""
+        if hasattr(dataset, "training_sequences"):
+            return cls.from_sequences(dataset.sem_ids_list, dataset.training_sequences(), train_holdout=0)
+        return cls.from_sequences(dataset.sem_ids_list, dataset.sequences)
 
     @classmethod
     def from_sequences(
@@ -68,6 +125,8 @@ class SemanticIdItemMapper:
         for validation and test.  Excluding them here prevents the SID-to-item
         resolver from leaking evaluation targets through popularity counts.
         """
+        if train_holdout < 0:
+            raise ValueError("train_holdout must be non-negative")
         popularity: Counter[int] = Counter()
         for sequence in sequences:
             end = max(len(sequence) - train_holdout, 0)
@@ -80,129 +139,69 @@ class SemanticIdItemMapper:
             return 0.0
         return (self.num_items - self.num_unique_sids) / self.num_items
 
+    def resolve_candidates(self, candidates, topk, deduplicate=True):
+        """Return padded item IDs and their source beam indices in rank order."""
+        if topk < 1:
+            raise ValueError("topk must be positive")
+        items, indices, seen = [], [], set()
+        for index, codes in enumerate(candidates):
+            item_id = self.sid_to_item.get(tuple(int(code) for code in codes))
+            if item_id is None or (deduplicate and item_id in seen):
+                continue
+            items.append(item_id)
+            indices.append(index)
+            seen.add(item_id)
+            if len(items) == topk:
+                break
+        missing = topk - len(items)
+        return items + [self.padding_item_id] * missing, indices + [-1] * missing
+
     def map_predictions(
         self,
         predicted_semantic_ids: torch.Tensor,
         topk: Optional[int] = None,
         deduplicate: bool = True,
-    ) -> torch.Tensor:
-        """Map ``[B, K, C]`` SIDs to ranked ``[B, topk]`` item IDs."""
-        if predicted_semantic_ids.ndim != 3:
-            raise ValueError(
-                "predicted_semantic_ids must have shape [batch, candidates, codes]"
-            )
+        *,
+        return_indices: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Map [B,K,C] SIDs to items and, optionally, the retained beam indices."""
+        import torch
 
-        batch_size, n_candidates, _ = predicted_semantic_ids.shape
-        output_k = n_candidates if topk is None else topk
+        if predicted_semantic_ids.ndim != 3:
+            raise ValueError("predicted_semantic_ids must have shape [batch, candidates, codes]")
+        batch_size, candidates, _ = predicted_semantic_ids.shape
+        output_k = candidates if topk is None else topk
         if output_k < 1:
             raise ValueError("topk must be positive")
 
-        rows = predicted_semantic_ids.detach().cpu().tolist()
-        mapped_rows: List[List[int]] = []
-        for row in rows:
-            ranked_items: List[int] = []
-            seen = set()
-            for sid_values in row:
-                item_id = self.sid_to_item.get(tuple(int(v) for v in sid_values))
-                if item_id is None or (deduplicate and item_id in seen):
-                    continue
-                ranked_items.append(item_id)
-                seen.add(item_id)
-                if len(ranked_items) == output_k:
-                    break
-            mapped_rows.append(
-                ranked_items + [self.padding_item_id] * (output_k - len(ranked_items))
+        items, indices = [], []
+        for row in predicted_semantic_ids.detach().cpu().tolist():
+            item_row, index_row = self.resolve_candidates(row, output_k, deduplicate)
+            items.append(item_row)
+            if return_indices:
+                indices.append(index_row)
+
+        def tensor(rows):
+            return torch.tensor(rows, dtype=torch.long, device=predicted_semantic_ids.device).reshape(
+                batch_size, output_k
             )
-        return torch.tensor(
-            mapped_rows, dtype=torch.long, device=predicted_semantic_ids.device
-        ).reshape(batch_size, output_k)
+
+        if return_indices:
+            return tensor(items), tensor(indices)
+        return tensor(items)
 
 
-class TopKAccumulator:
-    """
-    Accumulator for Recall@K and NDCG@K metrics.
-
-    Supports either semantic-ID vectors or scalar item IDs represented as a
-    length-one vector.  Headline recommender metrics should use item IDs.
-    """
-    def __init__(self, ks: List[int] = [1, 5, 10]):
-        self.ks = ks
-        self.reset()
-
-    def reset(self) -> None:
-        """Reset the accumulator."""
-        self.total = 0
-        self.recalls = defaultdict(float)
-        self.ndcgs = defaultdict(float)
+class TopKAccumulator(TopKEvaluator):
+    """Compatibility API for ranking vector-valued semantic IDs or [B, 1] item IDs."""
 
     def accumulate(self, actual: torch.Tensor, top_k: torch.Tensor) -> None:
-        """
-        Accumulate metrics for a batch.
-
-        Args:
-            actual: (B, id_dim) ground-truth IDs
-            top_k: (B, K, id_dim) top-K predicted IDs
-        """
-        B = actual.size(0)
-        K = top_k.size(1)
-
-        # Check if actual matches any of top_k predictions (exact match on all sem_id positions)
-        # actual: (B, D) -> (B, 1, D)
-        # top_k: (B, K, D)
-        matches = (actual.unsqueeze(1) == top_k).all(dim=-1)  # (B, K) - True if all positions match
-
-        # Find rank of first match (0-indexed), or K if no match
-        # matches: (B, K)
-        match_found = matches.any(dim=1)  # (B,)
-        first_match_rank = matches.float().argmax(dim=1)  # (B,) - rank of first True, or 0 if no True
-        # Fix: argmax returns 0 if no match, so we need to handle this
-        first_match_rank = torch.where(match_found, first_match_rank, torch.tensor(K, device=matches.device))
-
-        for k in self.ks:
-            # Recall@K: 1 if target in top-K, else 0
-            # ``match_found`` is essential when callers request a K larger than
-            # the available candidate list. A miss uses sentinel rank ``K``;
-            # without this guard, five candidates evaluated at @10 would turn
-            # every miss into a hit.
-            effective_k = min(k, K)
-            in_top_k = match_found & (first_match_rank < effective_k)
-            recall = in_top_k.float().sum().item()
-            self.recalls[k] += recall
-
-            # NDCG@K: 1/log2(rank+2) if target in top-K, else 0
-            # rank is 0-indexed, so DCG = 1/log2(rank+2)
-            dcg = torch.where(
-                in_top_k,
-                1.0 / torch.log2(first_match_rank.float() + 2),
-                torch.tensor(0.0, device=matches.device)
-            )
-            # IDCG = 1/log2(2) = 1 (best case: target at rank 0)
-            ndcg = dcg.sum().item()
-            self.ndcgs[k] += ndcg
-
-        self.total += B
+        """Match all code positions before computing a rank."""
+        if actual.ndim != 2 or top_k.ndim != 3 or actual.shape != (top_k.size(0), top_k.size(2)):
+            raise ValueError("expected aligned [batch, codes] and [batch, candidates, codes] tensors")
+        self.update_matches((actual.unsqueeze(1) == top_k).all(dim=-1))
 
     def sync_across_processes(self, accelerator) -> None:
-        """All-reduce the raw counts so reduce() returns global metrics.
-
-        Without this, reduce() on a sharded eval dataloader yields this rank's
-        shard only — and any is_best/early-stop decision derived from it can
-        diverge across ranks. Collective op: must be called by every rank.
-        """
-        counts = [float(self.total)]
-        for k in self.ks:
-            counts.extend([self.recalls[k], self.ndcgs[k]])
-        t = torch.tensor(counts, device=accelerator.device, dtype=torch.float32)
-        vals = accelerator.reduce(t, reduction="sum").tolist()
-        self.total = int(vals[0])
-        for i, k in enumerate(self.ks):
-            self.recalls[k] = vals[1 + 2 * i]
-            self.ndcgs[k] = vals[2 + 2 * i]
+        self.sync(accelerator)
 
     def reduce(self) -> Dict[str, float]:
-        """Compute final metrics."""
-        result = {}
-        for k in self.ks:
-            result[f"Recall@{k}"] = self.recalls[k] / self.total if self.total > 0 else 0
-            result[f"NDCG@{k}"] = self.ndcgs[k] / self.total if self.total > 0 else 0
-        return result
+        return self.compute()

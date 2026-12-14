@@ -1,26 +1,22 @@
+"""GenRec: A Model Zoo and Unified Framework for Generative Recommendation.
+
+Subpackages are loaded lazily so lightweight tooling (CLI, data splitting,
+benchmark checks, config inspection) does not require PyTorch or LLM runtimes.
 """
-GenRec: A Model Zoo for Generative Recommendation
+from __future__ import annotations
 
-This package provides implementations of various generative recommendation models:
-
-Baseline Models:
-    - SASRec: Self-Attentive Sequential Recommendation
-    - HSTU: Hierarchical Sequential Transduction Unit
-
-Generative Models:
-    - RQVAE: Residual Quantized VAE for semantic ID generation
-    - TIGER: Generative Retrieval with semantic IDs
-    - LCRec: LLM-based recommendation with collaborative semantics
-    - COBRA: Cascaded sparse-dense representations
-    - NoteLLM: Note recommendation with LLMs
-"""
+from importlib import import_module
 
 __version__ = "0.1.0"
 __author__ = "Qi Lu"
 
-from genrec import models
-from genrec import modules
-from genrec import data
-from genrec import trainers
+_SUBPACKAGES = ("core", "models", "modules", "data", "trainers", "utils")
+__all__ = [*_SUBPACKAGES, "__version__"]
 
-__all__ = ["models", "modules", "data", "trainers", "__version__"]
+
+def __getattr__(name: str):
+    if name in _SUBPACKAGES:
+        module = import_module(f"{__name__}.{name}")
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

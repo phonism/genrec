@@ -7,23 +7,19 @@ causal LM loss at every position.
 
 Format: C0_a C1_b C2_c <|item_sep|> C0_d C1_e C2_f <|item_sep|> ... C0_x C1_y C2_z
 """
-import os
+from collections.abc import Sequence
+from typing import Any, Dict
+
 import gin
 import torch
-
 from torch.utils.data import Dataset
-from typing import Dict, List, Any
 
-from genrec.data.amazon import (
-    AmazonItemDataset,
-    DATASET_CONFIGS,
-    parse_gzip_json,
-)
-from genrec.data.evaluation_protocol import select_protocol_sequences
+from genrec.data.amazon import AmazonItemDataset
+from genrec.data.amazon_sequences import AmazonSequenceViews
 
 
 @gin.configurable
-class AmazonOneRecCLMDataset(Dataset):
+class AmazonOneRecCLMDataset(AmazonSequenceViews, Dataset):
     """
     Amazon Dataset for OneRec CLM training.
 
@@ -44,7 +40,7 @@ class AmazonOneRecCLMDataset(Dataset):
         encoder_model_name: str = "./models_hub/sentence-t5-xl",
         rqvae_input_dim: int = 768,
         rqvae_embed_dim: int = 64,
-        rqvae_hidden_dims: List[int] = [512, 256, 128],
+        rqvae_hidden_dims: Sequence[int] = (512, 256, 128),
         rqvae_codebook_size: int = 256,
         rqvae_n_layers: int = 3,
         # RQ-KMeans config
@@ -92,7 +88,7 @@ class AmazonOneRecCLMDataset(Dataset):
             rqvae = RqVae(
                 input_dim=rqvae_input_dim,
                 embed_dim=rqvae_embed_dim,
-                hidden_dims=rqvae_hidden_dims,
+                hidden_dims=list(rqvae_hidden_dims),
                 codebook_size=rqvae_codebook_size,
                 codebook_kmeans_init=False,
                 codebook_normalize=False,
@@ -106,44 +102,9 @@ class AmazonOneRecCLMDataset(Dataset):
             with torch.no_grad():
                 self.sem_ids_list = rqvae.get_semantic_ids(self.item_embeddings).sem_ids.tolist()
 
-        self._load_sequences()
-        self._generate_samples()
-
-    def _load_sequences(self) -> None:
-        """Load user interaction sequences from reviews."""
-        config = DATASET_CONFIGS[self.split]
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
-
-        user_sequences: Dict[str, List[tuple]] = {}
-        item_id_mapping: Dict[str, int] = {}
-
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            user_id = review.get('reviewerID')
-            timestamp = review.get('unixReviewTime', 0)
-
-            if asin and user_id:
-                if asin not in item_id_mapping:
-                    item_id_mapping[asin] = len(item_id_mapping)
-
-                item_id = item_id_mapping[asin]
-                if user_id not in user_sequences:
-                    user_sequences[user_id] = []
-                user_sequences[user_id].append((timestamp, item_id))
-
-        selected, self.protocol_info = select_protocol_sequences(
-            user_sequences,
-            self.train_test_split,
-            protocol=self.evaluation_protocol,
-            min_seq_len=5,
-            temporal_train_ratio=self.temporal_train_ratio,
-            temporal_valid_ratio=self.temporal_valid_ratio,
-        )
-        self.sequences = [[item_id for _, item_id in seq] for _, seq in selected]
-
-        self.num_items = len(item_id_mapping)
-        print(f"Loaded {len(self.sequences)} user sequences for OneRec CLM "
-              f"(protocol={self.evaluation_protocol})")
+        # The five-event cohort is fixed. min_seq_len applies to the CLM training window.
+        self._read_interactions(min_user_events=5)
+        self._build_split()
 
     def _generate_samples(self) -> None:
         """Generate samples: one per user.
@@ -157,33 +118,18 @@ class AmazonOneRecCLMDataset(Dataset):
         keep = self._max_seq_len
 
         if self.train_test_split == "train":
-            for full_seq in self.sequences:
-                seq = full_seq[:-2][-keep:]  # Leave last 2 for valid/test
+            for visible in self.visible_sequences:
+                seq = visible[-keep:]
                 if len(seq) >= self.min_seq_len:
-                    self.samples.append({'item_seq': seq, 'task': 'clm'})
-        elif self.train_test_split == "valid":
-            for full_seq in self.sequences:
-                seq = full_seq[:-1]
-                if len(seq) >= 2:
-                    history = seq[:-1][-keep:]
-                    target = seq[-1]
-                    self.samples.append({
-                        'item_seq': history,
-                        'target': target,
-                        'target_sem_ids': self.sem_ids_list[target] if target < len(self.sem_ids_list) else [0] * self.n_codebooks,
-                        'task': 'seqrec',
-                    })
-        else:  # test
-            for full_seq in self.sequences:
-                if len(full_seq) >= 2:
-                    history = full_seq[:-1][-keep:]
-                    target = full_seq[-1]
-                    self.samples.append({
-                        'item_seq': history,
-                        'target': target,
-                        'target_sem_ids': self.sem_ids_list[target] if target < len(self.sem_ids_list) else [0] * self.n_codebooks,
-                        'task': 'seqrec',
-                    })
+                    self.samples.append({"item_seq": seq, "task": "clm"})
+        else:
+            for _, history, target in self.last_transitions(keep):
+                self.samples.append({
+                    "item_seq": history,
+                    "target": target,
+                    "target_sem_ids": self.sem_ids_list[target] if target < len(self.sem_ids_list) else [0] * self.n_codebooks,
+                    "task": "seqrec",
+                })
 
         print(f"Generated {len(self.samples)} OneRec CLM samples for {self.train_test_split}")
 

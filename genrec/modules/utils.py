@@ -5,6 +5,7 @@ import argparse
 import gin
 import logging
 import os
+import re
 import torch
 from datetime import datetime
 from genrec.data.schemas import TokenizedSeqBatch
@@ -129,21 +130,30 @@ def get_run_split(default: str = "unknown") -> str:
     return _RUN_CONTEXT.get("split", default)
 
 
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+
+
+def expand_config_env(text: str) -> str:
+    """Expand ``${VAR}`` and ``${VAR:-default}`` placeholders using ``os.environ``."""
+    def _replace(match: re.Match) -> str:
+        name, default = match.group(1), match.group(2)
+        value = os.environ.get(name)
+        if value is not None:
+            return value
+        if default is not None:
+            return default
+        return match.group(0)
+
+    return _ENV_VAR_RE.sub(_replace, text)
+
+
 def parse_config():
     """
-    Parse the gin config file with {split} placeholder support.
-
-    The config file can use {split} as a placeholder that gets replaced
-    by the --split argument value.
+    Parse the gin config file with ``{split}`` and ``${ENV_VAR:-default}`` support.
 
     Examples:
         python trainer.py config.gin --split beauty
         python trainer.py config.gin --split sports --gin "train.epochs=500"
-
-    Returns:
-        The parsed argparse.Namespace (config_path, split, gin). Most call sites
-        ignore the return value; trainers that want the resolved split should
-        prefer `get_run_split()`.
     """
     parser = argparse.ArgumentParser()
     parser.add_argument("config_path", type=str, help="Path to gin config file.")
@@ -154,21 +164,23 @@ def parse_config():
     args = parser.parse_args()
 
     # Read config file
-    with open(args.config_path, 'r') as f:
+    with open(args.config_path, 'r', encoding='utf-8') as f:
         config_content = f.read()
 
-    # Replace {split} placeholder if --split is provided
+    # Expand environment variables and {split} placeholder
+    config_content = expand_config_env(config_content)
     if args.split:
         config_content = config_content.replace('{split}', args.split)
 
     # Parse config
     gin.parse_config(config_content)
 
-    # Apply additional gin bindings (also replace {split} placeholder)
+    # Apply additional gin bindings (also expand env vars and {split})
     if args.gin:
+        bindings = [expand_config_env(g) for g in args.gin]
         if args.split:
-            args.gin = [g.replace('{split}', args.split) for g in args.gin]
-        gin.parse_config(args.gin)
+            bindings = [g.replace('{split}', args.split) for g in bindings]
+        gin.parse_config(bindings)
 
     _RUN_CONTEXT["split"] = args.split
     _RUN_CONTEXT["config_path"] = args.config_path

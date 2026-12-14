@@ -123,6 +123,16 @@ class HSTU(nn.Module):
                 nn.init.ones_(module.weight)
                 nn.init.zeros_(module.bias)
 
+    def _encode(self, input_ids: torch.Tensor, timestamps: Optional[torch.Tensor]) -> torch.Tensor:
+        """Apply the same causal and padding masks for both training objectives and inference."""
+        length = input_ids.size(1)
+        causal_mask = torch.ones(length, length, device=input_ids.device, dtype=torch.bool).triu(1)
+        padding_mask = input_ids.eq(0)
+        x = self.emb_dropout(self.item_embedding(input_ids))
+        for layer in self.layers:
+            x = layer(x, causal_mask, padding_mask, timestamps)
+        return self.final_norm(x)
+
     def forward(
         self,
         input_ids: torch.Tensor,  # [B, L]
@@ -131,6 +141,8 @@ class HSTU(nn.Module):
         sampled_softmax: bool = False,
         num_negatives: int = 128,
         sampling_strategy: str = "local",
+        *,
+        last_only: bool = False,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
         Forward pass.
@@ -145,35 +157,19 @@ class HSTU(nn.Module):
             num_negatives / sampling_strategy: only used when sampled_softmax=True.
 
         Returns:
-            logits: Prediction logits [B, L, num_items+1]
+            logits: [B, L, num_items+1], or [B, num_items+1] with last_only.
             loss: Cross-entropy loss if targets provided
         """
+        if last_only and (targets is not None or sampled_softmax):
+            raise ValueError("last_only is for full-catalog inference")
         if sampled_softmax:
             return self.forward_sampled_softmax(
                 input_ids, timestamps, targets,
                 num_negatives=num_negatives, sampling_strategy=sampling_strategy,
             )
-        B, L = input_ids.shape
-        device = input_ids.device
-
-        # Causal mask
-        causal_mask = torch.triu(torch.ones(L, L, device=device), diagonal=1).bool()
-
-        # Padding mask
-        padding_mask = (input_ids == 0)
-
-        # Item embedding
-        x = self.item_embedding(input_ids)  # [B, L, D]
-        x = self.emb_dropout(x)
-
-        # Apply HSTU layers
-        for layer in self.layers:
-            x = layer(x, causal_mask, padding_mask, timestamps)
-
-        x = self.final_norm(x)
-
+        x = self._encode(input_ids, timestamps)
         # Prediction via dot product with item embeddings (optionally L2-normed + temp-scaled)
-        logits = self._compute_logits(x)  # [B, L, V]
+        logits = self._compute_logits(x[:, -1, :] if last_only else x)
 
         # Compute loss
         loss = None
@@ -211,19 +207,8 @@ class HSTU(nn.Module):
             - "global": legacy GenRec behavior using one shared, deduplicated
               uniform-negative set for the whole batch.
         """
-        B, L = input_ids.shape
         device = input_ids.device
-
-        causal_mask = torch.triu(torch.ones(L, L, device=device), diagonal=1).bool()
-        padding_mask = (input_ids == 0)
-
-        x = self.item_embedding(input_ids)
-        x = self.emb_dropout(x)
-
-        for layer in self.layers:
-            x = layer(x, causal_mask, padding_mask, timestamps)
-
-        x = self.final_norm(x)  # [B, L, D]
+        x = self._encode(input_ids, timestamps)
 
         # Full-vocab logits are only needed on the no-target (eval) path; during
         # training they'd be a [B, L, V] matmul whose result the trainer discards.
@@ -312,10 +297,9 @@ class HSTU(nn.Module):
     @torch.no_grad()
     def predict(self, input_ids: torch.Tensor, timestamps: Optional[torch.Tensor] = None, top_k: int = 10) -> torch.Tensor:
         """Predict top-k items for next item (uses same score function as training)."""
-        logits, _ = self.forward(input_ids, timestamps)
-        last_logits = logits[:, -1, :].clone()
+        last_logits, _ = self.forward(input_ids, timestamps, last_only=True)
         last_logits[:, 0] = float('-inf')  # Exclude padding
-        _, top_k_items = torch.topk(last_logits, top_k, dim=-1)
+        _, top_k_items = torch.topk(last_logits, min(top_k, self.num_items), dim=-1)
         return top_k_items
 
 

@@ -11,21 +11,21 @@ LCRec uses 6 training tasks:
 - preferenceobtain: Given history, infer user preferences
 """
 import os
+import random
+from collections.abc import Sequence
+from typing import Any, Dict, List, Optional, Set
+
 import gin
 import torch
-import random
-
-from torch.utils.data import Dataset
-from typing import Dict, List, Any, Optional, Set
 
 from genrec.data.amazon import (
-    AmazonItemDataset,
     DATASET_CONFIGS,
+    AmazonItemDataset,
     parse_gzip_json,
     semantic_id_layer_usage,
 )
-from genrec.data.evaluation_protocol import select_protocol_sequences
-
+from genrec.data.amazon_sequences import AmazonPromptDataset
+from genrec.data.eval_prompts import EvaluationPrompts
 
 # SFT prompt format (matching official LC-Rec implementation)
 SFT_PROMPT = (
@@ -164,7 +164,7 @@ PROMPT_TEMPLATES = {
 
 
 @gin.configurable
-class AmazonLCRecDataset(Dataset):
+class AmazonLCRecDataset(AmazonPromptDataset):
     """
     Amazon Dataset for LCRec training.
 
@@ -189,7 +189,7 @@ class AmazonLCRecDataset(Dataset):
         # RQVAE config - should match pretrained model (official LC-Rec settings)
         rqvae_input_dim: int = 768,
         rqvae_embed_dim: int = 64,  # Official: 64
-        rqvae_hidden_dims: List[int] = [512, 256, 128],  # Official config
+        rqvae_hidden_dims: Sequence[int] = (512, 256, 128),  # Official config
         rqvae_codebook_size: int = 256,
         rqvae_n_layers: int = 5,  # Official: 5 codebooks
         uniform_semantic_mapping: bool = False,
@@ -200,6 +200,8 @@ class AmazonLCRecDataset(Dataset):
         evaluation_protocol: str = "leave_one_out",
         temporal_train_ratio: float = 0.8,
         temporal_valid_ratio: float = 0.1,
+        eval_prompt_seed: int = 0,
+        eval_prompt_index: Optional[int] = None,
     ) -> None:
         from genrec.models.rqvae import RqVae
 
@@ -217,6 +219,9 @@ class AmazonLCRecDataset(Dataset):
         self.evaluation_protocol = evaluation_protocol
         self.temporal_train_ratio = temporal_train_ratio
         self.temporal_valid_ratio = temporal_valid_ratio
+        self.eval_prompts = EvaluationPrompts(
+            tuple(PROMPT_TEMPLATES["seqrec"]), eval_prompt_seed, eval_prompt_index
+        )
 
         # Default: enable all tasks
         self.enabled_tasks: Set[str] = set(enabled_tasks or [
@@ -316,26 +321,16 @@ class AmazonLCRecDataset(Dataset):
         )
 
         # Load item metadata for text
+        self._read_interactions()
         self._load_item_metadata()
 
-        # Load user sequences and generate samples
-        self._load_sequences()
-        self._generate_samples()
+        self._build_split()
 
     def _load_item_metadata(self) -> None:
         """Load item metadata for text generation."""
         config = DATASET_CONFIGS[self.split]
         meta_path = os.path.join(self.root, "raw", self.split, config["meta"])
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
-
-        # Build item mapping from reviews
-        item_id_mapping: Dict[str, int] = {}
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            if asin and asin not in item_id_mapping:
-                item_id_mapping[asin] = len(item_id_mapping)
-
-        # Load metadata
+        item_id_mapping = self.item_id_mapping
         self.item_texts: Dict[int, str] = {}
         self.item_titles: Dict[int, str] = {}
         self.item_categories: Dict[int, str] = {}
@@ -368,200 +363,55 @@ class AmazonLCRecDataset(Dataset):
 
         self.num_items = len(item_id_mapping)
 
-    def _load_sequences(self) -> None:
-        """Load user interaction sequences from reviews."""
-        config = DATASET_CONFIGS[self.split]
-        reviews_path = os.path.join(self.root, "raw", self.split, config["reviews"])
+    evaluation_task = "seqrec"
+    history_sep = HISTORY_SEP
+    add_prefix = ADD_PREFIX
 
-        user_sequences: Dict[str, List[tuple]] = {}
-        item_id_mapping: Dict[str, int] = {}
-
-        for review in parse_gzip_json(reviews_path):
-            asin = review.get('asin')
-            user_id = review.get('reviewerID')
-            timestamp = review.get('unixReviewTime', 0)
-
-            if asin and user_id:
-                if asin not in item_id_mapping:
-                    item_id_mapping[asin] = len(item_id_mapping)
-
-                item_id = item_id_mapping[asin]
-                if user_id not in user_sequences:
-                    user_sequences[user_id] = []
-                user_sequences[user_id].append((timestamp, item_id))
-
-        selected, self.protocol_info = select_protocol_sequences(
-            user_sequences,
-            self.train_test_split,
-            protocol=self.evaluation_protocol,
-            min_seq_len=5,
-            temporal_train_ratio=self.temporal_train_ratio,
-            temporal_valid_ratio=self.temporal_valid_ratio,
-        )
-        self.user_ids = [uid for uid, _ in selected]
-        self.sequences = [[item_id for _, item_id in seq] for _, seq in selected]
-
-        print(f"Loaded {len(self.sequences)} user sequences for LCRec "
-              f"(protocol={self.evaluation_protocol})")
-
-    def _generate_samples(self) -> None:
-        """Generate training/evaluation samples based on enabled tasks."""
-        # Fix random seed to ensure all DDP ranks generate identical samples.
-        # Without this, random.random() in fusionseqrec/itemsearch sampling produces
-        # different sample counts per rank, causing NCCL deadlock at epoch boundaries.
-        rng_state = random.getstate()
-        random.seed(42)
-
-        self.samples = []
-
-        if self.train_test_split == "train":
-            self._generate_train_samples()
-        else:
-            self._generate_eval_samples()
-
-        print(f"Generated {len(self.samples)} LCRec samples for {self.train_test_split}")
-        # Print task distribution
-        task_counts = {}
-        for s in self.samples:
-            task_counts[s['task']] = task_counts.get(s['task'], 0) + 1
-        print(f"Task distribution: {task_counts}")
-
-        # Restore random state so downstream randomness (e.g. DataLoader shuffling) is unaffected
-        random.setstate(rng_state)
-
-    def _generate_train_samples(self) -> None:
-        """Generate training samples for all enabled tasks."""
-        # Sequence-based tasks
-        for user_idx, full_seq in enumerate(self.sequences):
-            seq = full_seq[:-2]  # Leave last 2 for valid/test
+    def _training_examples(self):
+        """Keep task sampling identical across ranks without changing the global RNG."""
+        rng = random.Random(42)
+        tasks = [
+            (task, self.task_sample_weights.get(task, default))
+            for task, default in (("seqrec", 1.0), ("fusionseqrec", 0.5), ("itemsearch", 0.3))
+            if task in self.enabled_tasks
+        ]
+        for seq in self.visible_sequences:
             if len(seq) < 2:
                 continue
-
-            # SeqRec samples (sliding window)
-            if "seqrec" in self.enabled_tasks:
+            # LCRec groups transitions by task within each user. Only sampled
+            # tasks draw from the RNG, even when their configured rate is 1.
+            for task, rate in tasks:
                 for i in range(1, len(seq)):
-                    history = seq[max(0, i - self._max_seq_len):i]
-                    target = seq[i]
-                    self.samples.append({
-                        'task': 'seqrec',
-                        'history': history,
-                        'target': target,
-                    })
+                    if task == "seqrec" or rng.random() < rate:
+                        yield {"task": task, "history": seq[max(0, i - self.max_seq_len):i], "target": seq[i]}
+            if ("preferenceobtain" in self.enabled_tasks
+                    and rng.random() < self.task_sample_weights.get("preferenceobtain", 0.3)):
+                yield {"task": "preferenceobtain", "history": seq[-self.max_seq_len:]}
 
-            # FusionSeqRec samples
-            if "fusionseqrec" in self.enabled_tasks:
-                for i in range(1, len(seq)):
-                    if random.random() < self.task_sample_weights.get("fusionseqrec", 0.5):
-                        history = seq[max(0, i - self._max_seq_len):i]
-                        target = seq[i]
-                        self.samples.append({
-                            'task': 'fusionseqrec',
-                            'history': history,
-                            'target': target,
-                        })
-
-            # ItemSearch samples (simulate search query from target item)
-            if "itemsearch" in self.enabled_tasks:
-                for i in range(1, len(seq)):
-                    if random.random() < self.task_sample_weights.get("itemsearch", 0.3):
-                        history = seq[max(0, i - self._max_seq_len):i]
-                        target = seq[i]
-                        self.samples.append({
-                            'task': 'itemsearch',
-                            'history': history,
-                            'target': target,
-                        })
-
-            # PreferenceObtain samples
-            if "preferenceobtain" in self.enabled_tasks:
-                if random.random() < self.task_sample_weights.get("preferenceobtain", 0.3):
-                    history = seq[-self._max_seq_len:]
-                    self.samples.append({
-                        'task': 'preferenceobtain',
-                        'history': history,
-                    })
-
-        # Item-based tasks (all items) - with subtypes like official LC-Rec
-        if "item2index" in self.enabled_tasks:
-            for item_id in range(self.num_items):
-                if item_id < len(self.sem_ids_list):
-                    # Add all three subtypes: title, description, combined
-                    for subtype in ['title', 'desc', 'combined']:
-                        self.samples.append({
-                            'task': 'item2index',
-                            'item_id': item_id,
-                            'subtype': subtype,
-                        })
-
-        if "index2item" in self.enabled_tasks:
-            for item_id in range(self.num_items):
-                if item_id < len(self.sem_ids_list):
-                    # Add all three subtypes: title, description, combined
-                    for subtype in ['title', 'desc', 'combined']:
-                        self.samples.append({
-                            'task': 'index2item',
-                            'item_id': item_id,
-                            'subtype': subtype,
-                        })
-
-    def _generate_eval_samples(self) -> None:
-        """Generate evaluation samples (seqrec only for fair comparison)."""
-        if self.train_test_split == "valid":
-            for user_idx, full_seq in enumerate(self.sequences):
-                seq = full_seq[:-1]
-                if len(seq) >= 2:
-                    history = seq[max(0, len(seq) - 1 - self._max_seq_len):-1]
-                    target = seq[-1]
-                    self.samples.append({
-                        'task': 'seqrec',
-                        'history': history,
-                        'target': target,
-                    })
-        else:  # test
-            for user_idx, full_seq in enumerate(self.sequences):
-                if len(full_seq) >= 2:
-                    history = full_seq[max(0, len(full_seq) - 1 - self._max_seq_len):-1]
-                    target = full_seq[-1]
-                    self.samples.append({
-                        'task': 'seqrec',
-                        'history': history,
-                        'target': target,
-                    })
-
-    def _sem_ids_to_tokens(self, sem_ids: List[int]) -> str:
-        """Convert semantic IDs to codebook token string."""
-        tokens = []
-        for c, code in enumerate(sem_ids):
-            tokens.append(f"<C{c}_{code}>")
-        return "".join(tokens)
-
-    def _history_to_tokens(self, history: List[int]) -> str:
-        """Convert history item IDs to token string with numbered prefixes (official LC-Rec format)."""
-        tokens = []
-        for idx, item_id in enumerate(history):
-            if item_id < len(self.sem_ids_list):
-                item_token = self._sem_ids_to_tokens(self.sem_ids_list[item_id])
-            else:
-                item_token = "<UNK>"
-            if ADD_PREFIX:
-                tokens.append(f"{idx + 1}. {item_token}")
-            else:
-                tokens.append(item_token)
-        return HISTORY_SEP.join(tokens)
+        for task in ("item2index", "index2item"):
+            if task in self.enabled_tasks:
+                for item in range(min(self.num_items, len(self.sem_ids_list))):
+                    for subtype in ("title", "desc", "combined"):
+                        yield {"task": task, "item_id": item, "subtype": subtype}
 
     def _get_random_prompt(self, task: str) -> str:
         """Get a random prompt template for the task."""
         templates = PROMPT_TEMPLATES.get(task, PROMPT_TEMPLATES["seqrec"])
         return random.choice(templates)
 
-    def _format_seqrec(self, history: List[int], target: int) -> Dict[str, str]:
+    def _format_seqrec(
+        self, history: List[int], target: int, template_id: Optional[int] = None,
+    ) -> Dict[str, str]:
         """Format sequence recommendation task using SFT format."""
         history_str = self._history_to_tokens(history)
         target_tokens = self._sem_ids_to_tokens(
             self.sem_ids_list[target] if target < len(self.sem_ids_list) else [0] * self.n_codebooks
         )
 
-        prompt_template = self._get_random_prompt("seqrec")
+        prompt_template = (
+            self._get_random_prompt("seqrec") if template_id is None
+            else self.eval_prompts.templates[template_id]
+        )
         instruction = prompt_template.format(history=history_str)
         prompt = SFT_PROMPT.format(instruction=instruction)
         response = target_tokens
@@ -613,19 +463,14 @@ class AmazonLCRecDataset(Dataset):
         return {"prompt": prompt, "response": response}
 
     def _format_fusionseqrec(self, history: List[int], target: int) -> Dict[str, str]:
-        """Format fusion sequence recommendation task (predict title/description)."""
+        """Predict the next item's title from the sequence of semantic IDs."""
         history_str = self._history_to_tokens(history)
         target_title = self.item_titles.get(target, f"item_{target}")
-        target_text = self.item_texts.get(target, f"item_{target}")
-        description = target_text.replace(target_title, "").strip(" -()") or target_title
 
         prompt_template = self._get_random_prompt("fusionseqrec")
         instruction = prompt_template.format(history=history_str)
         prompt = SFT_PROMPT.format(instruction=instruction)
-        # Response can be title or description depending on the prompt
-        response = target_title
-
-        return {"prompt": prompt, "response": response}
+        return {"prompt": prompt, "response": target_title}
 
     def _format_itemsearch(self, history: List[int], target: int) -> Dict[str, str]:
         """Format item search task."""
@@ -680,19 +525,13 @@ class AmazonLCRecDataset(Dataset):
 
         return {"prompt": prompt, "response": response}
 
-    @property
-    def max_seq_len(self) -> int:
-        return self._max_seq_len
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         sample = self.samples[idx]
         task = sample['task']
 
         if task == 'seqrec':
-            formatted = self._format_seqrec(sample['history'], sample['target'])
+            template_id = None if self.train_test_split == "train" else sample["template_id"]
+            formatted = self._format_seqrec(sample['history'], sample['target'], template_id)
             return {
                 'task': task,
                 'prompt': formatted['prompt'],

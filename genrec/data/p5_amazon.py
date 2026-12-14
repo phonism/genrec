@@ -1,30 +1,27 @@
 """
 Amazon Reviews Dataset
 """
-import gzip
 import json
-import numpy as np
 import os
 import os.path as osp
-import pandas as pd
+import random
+from collections import defaultdict
+from typing import Callable, List, Optional
+
 import gin
+import numpy as np
+import pandas as pd
 import polars as pl
 import torch
-import random
-
-from collections import defaultdict
-from torch_geometric.data import download_google_url
-from torch_geometric.data import extract_zip
-from torch_geometric.data import HeteroData
-from torch_geometric.data import InMemoryDataset
-from torch_geometric.io import fs
-from typing import Callable
-from typing import Optional, List
 from einops import rearrange
 from sentence_transformers import SentenceTransformer
-from genrec.models.rqvae import RqVae
-from genrec.data.schemas import SeqBatch, FUT_SUFFIX, SeqData
 from torch.utils.data import Dataset
+from torch_geometric.data import HeteroData, InMemoryDataset, download_google_url, extract_zip
+from torch_geometric.io import fs
+
+from genrec.data.amazon_records import parse_gzip_json as parse
+from genrec.data.schemas import FUT_SUFFIX, SeqData
+from genrec.models.rqvae import RqVae
 
 
 class PreprocessingMixin:
@@ -221,14 +218,6 @@ class PreprocessingMixin:
         
         return out
 
-def parse(path):
-    """
-    Parse the data
-    """
-    g = gzip.open(path, "r")
-    for l in g:
-        yield eval(l)
-
 
 class AmazonReviews(InMemoryDataset, PreprocessingMixin):
     """
@@ -401,9 +390,7 @@ class P5AmazonReviewsItemDataset(Dataset):
         return self.item_data.shape[0]
 
     def __getitem__(self, idx):
-        item_ids = torch.tensor(idx).unsqueeze(0) if not isinstance(idx, torch.Tensor) else idx
-        x = self.item_data[idx, :768].tolist()
-        return x
+        return self.item_data[idx, :768].tolist()
     
     
 @gin.configurable
@@ -502,4 +489,3 @@ class P5AmazonReviewsSeqDataset(Dataset):
 if __name__ == "__main__":
     data = P5AmazonReviewsSeqDataset(root="dataset/amazon", split="beauty")
     print(data[0])
-    
