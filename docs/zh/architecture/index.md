@@ -2,7 +2,7 @@
 
 本章说明仓库**现在实际如何工作**：数据怎样变成训练样本，Gin 怎样把配置注入脚本，模型和训练器之间有哪些真实接口，推荐结果如何从 semantic ID（SID）还原成 item，以及怎样产出可审计的 `results.json`。它不是对论文架构的替代；模型原理、论文差异和未实现模型见[模型总览](../models/overview.md)，本章聚焦工程实现与维护约定。
 
-> GenRec 是研究代码库，不是统一训练框架。当前不存在公共的 `BaseDataset`、`BaseModel` 或 `BaseTrainer`。每个训练器都是独立入口，复用的是少量工具函数和评估组件。维护时应以对应训练器的调用链为准，不能假定一个训练器支持的能力会自动出现在其他训练器中。
+> 各模型保留独立的 Gin 入口。SASRec、HSTU、TIGER、LCRec、OneRec SFT/CLM、COBRA 和 RPG 等通过 `TrainerEngine` 共享训练循环、选模与测试流程。模型专用的损失、解码和保存格式由训练器提供。接入新模型或恢复训练前，先看[共享数据与训练接口](unified-design.md)。
 
 ## 一张图看完整链路
 
@@ -36,8 +36,8 @@ __main__
       └─ train_*()         # @gin.configurable 顶层函数
           ├─ Dataset / collate_fn / DataLoader
           ├─ model / optimizer / scheduler
-          ├─ Accelerator.prepare(...)（TIGER、RQ-KMeans 例外）
-          ├─ train → valid → checkpoint selection → test
+          ├─ Accelerator.prepare(...)（按训练器选择）
+          ├─ train → valid → restore selected weights → test
           └─ save_run_results(...)
 ```
 
@@ -47,9 +47,9 @@ __main__
 
 | 对象 | 数据表示 | 主入口 | 主要产物 | headline 评估层级 |
 |---|---|---|---|---|
-| SASRec | 1-based item ID，`0` padding | [`sasrec_trainer.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/sasrec_trainer.py) | 原始 `state_dict` | item |
-| HSTU | item ID + timestamp | [`hstu_trainer.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/hstu_trainer.py) | 原始 `state_dict` | item |
-| TIGER | RQ-VAE SID | [`tiger_trainer.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/tiger_trainer.py) | 原始 `state_dict` | SID 经训练集流行度解析后的 item |
+| SASRec | 1-based item ID，`0` padding | [`sasrec_trainer.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/sasrec_trainer.py) | 训练断点，权重在 `model` 字段 | item |
+| HSTU | item ID + timestamp | [`hstu_trainer.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/hstu_trainer.py) | 训练断点，权重在 `model` 字段 | item |
+| TIGER | RQ-VAE SID | [`tiger_trainer.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/tiger_trainer.py) | 独立的最佳权重与可选续训断点 | SID 经训练集流行度解析后的 item |
 | LCRec | 文本 prompt + RQ-VAE SID token | [`lcrec_trainer.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/lcrec_trainer.py) | Hugging Face 目录 | SID 经训练集流行度解析后的 item |
 | OneRec SFT / CLM / GRPO | 文本或扁平序列 + RQ-KMeans SID token | 三个 [`onerec_*_trainer.py`](https://github.com/phonism/genrec/tree/main/genrec/trainers) | Hugging Face 目录 | SID 经训练集流行度解析后的 item |
 | COBRA | SID token + dense item text vector | [`cobra_trainer.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/cobra_trainer.py) | 含优化器状态的 dict checkpoint | BeamFusion 输出 item |

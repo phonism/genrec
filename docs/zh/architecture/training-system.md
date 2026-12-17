@@ -10,7 +10,7 @@ if __name__ == "__main__":
     train_or_fit()
 ```
 
-顶层函数被 `@gin.configurable` 装饰，数据类同样常被装饰。一次运行的解析/实例化顺序是：
+顶层函数和许多数据类通过 `@gin.configurable` 接收配置。使用[共享训练引擎](unified-design.md)的序列训练器默认按下图执行验证选模。
 
 ```mermaid
 sequenceDiagram
@@ -24,13 +24,15 @@ sequenceDiagram
     U->>U: 文本替换 {split}
     U->>G: parse_config(file), 再 parse_config(overrides)
     CLI->>T: 调用 @gin.configurable 顶层函数
-    T->>D: train / valid / test Dataset
+    T->>D: 创建训练集和验证集
     T->>A: prepare(model, optimizer, scheduler, dataloader)
     loop epoch / step
         T->>T: forward → loss → backward → step
         T->>T: distributed eval → selection
     end
-    T->>T: checkpoint + results.json
+    T->>T: 在各进程恢复所选权重
+    T->>D: 创建测试集
+    T->>T: 测试并保存 results.json
 ```
 
 不要在 import trainer 模块时就调用 `gin.clear_config()` 或构造大模型；matrix runner 通过子进程隔离 Gin 全局状态。
@@ -39,7 +41,7 @@ sequenceDiagram
 
 ### 随机种子
 
-[`set_seed(seed, deterministic=False)`](https://github.com/phonism/genrec/blob/main/genrec/trainers/trainer_utils.py) 设置 Python、NumPy、PyTorch CPU/CUDA RNG，并写 `PYTHONHASHSEED`。注意后者在进程启动后才写入，不能倒推改变已经产生的 Python hash；`AmazonSeqDataset` 还用 `hash(user_id) % 10000` 作为日志 user ID，因此需要位级复现时应在启动进程前设置 `PYTHONHASHSEED`。
+[`set_seed(seed, deterministic=False)`](https://github.com/phonism/genrec/blob/main/genrec/trainers/trainer_utils.py) 设置 Python、NumPy、PyTorch CPU/CUDA 的随机种子，并写入 `PYTHONHASHSEED`。该环境变量在解释器启动时生效。TIGER 和 COBRA 的 Amazon 适配器使用 `stable_hash_bucket`，同一用户的分桶不受 Python 进程哈希种子影响。
 
 数据构造中显式固定为 42 的部分（如 item 95/5 mask、部分 task 采样）不会随 trainer seed 变化；模型初始化、dropout、DataLoader shuffle 和运行期负采样会变化。
 
@@ -59,7 +61,7 @@ sequenceDiagram
 - eval 的原始计数必须让所有 rank 参与 all-reduce；
 - 保存 wrapped/FSDP 模型时不能默认只有 main rank 能完成完整 state gathering。
 
-TIGER 不使用 Accelerate，只在 `cuda` 可用时选择一个 device；RQ-KMeans 是 CPU/sklearn。不要用 `accelerate launch` 假定这两者会自动变成正确的数据并行。
+TIGER 调用 `setup_accelerator(amp=False)` 选择设备，检测到多个进程时会直接报错。RQ-KMeans 的 sklearn 训练路径使用 CPU。
 
 ### logger 与 W&B
 
@@ -71,41 +73,43 @@ TIGER 不使用 Accelerate，只在 `cuda` 可用时选择一个 device；RQ-KMe
 
 | trainer | optimizer / schedule | 核心 loss | best 选择 | checkpoint / 恢复 |
 |---|---|---|---|---|
-| SASRec | Adam，默认无 scheduler | CE 或原始 BCE（一正一负） | valid Recall@10 | 原始 `state_dict`；无优化器恢复 |
-| HSTU | Adam，默认无 scheduler | full CE 或 sampled softmax | valid Recall@10 | 原始 `state_dict`；无优化器恢复 |
-| TIGER | Adam；可选 linear warmup + cosine | T5 teacher-forced CE | valid Recall@10 | `best_model.pt` 原始 `state_dict` |
+| SASRec | Adam | CE 或 BCE（一正一负） | valid Recall@10 | `checkpoint_best.pt` 和周期断点可续训 |
+| HSTU | Adam | full CE 或 sampled softmax | valid Recall@10 | `checkpoint_best.pt` 和周期断点可续训 |
+| TIGER | Adam，可选 linear warmup + cosine | T5 teacher-forced CE | valid Recall@10 | `best_model.pt` 保存权重，`latest_training_state.pt` 用于续训 |
 | RQ-VAE | AdamW + linear warmup | reconstruction + commitment/quantization | 不做推荐 best selection | dict：model/config/optimizer/scheduler/epoch 或 iter |
 | RQ-KMeans | sklearn KMeans/MiniBatchKMeans | residual clustering | 无 | `rqkmeans.pt` centroid dict |
 | LCRec | AdamW + cosine warmup | causal LM CE | valid item Recall@10 | HF `checkpoint_best`/周期/最终目录；best 权重 one-shot test |
 | OneRec SFT | AdamW + cosine warmup | response causal LM；可手工 label smoothing | valid Recall@10 + patience | HF `checkpoint_best`/epoch/final，FSDP-aware |
-| OneRec CLM | AdamW + cosine warmup | flat stream causal LM | valid Recall@10 + patience | HF `checkpoint_best`/epoch/final，main-only 保存 |
+| OneRec CLM | AdamW + cosine warmup | flat stream causal LM | valid Recall@10 + patience | HF `checkpoint_best`/epoch/final，与 SFT 共用保存回调 |
 | OneRec GRPO | AdamW + cosine warmup | PPO clipped policy + k3 KL | valid item Recall@10，初始 SFT 也参与选择；best_state 在内存保留并用于最终 test | HF epoch/final；不单独落盘 best，`best_epoch=-1` 表示回选 SFT |
 | COBRA | AdamW + cosine warmup | weighted sparse cascade CE + dense InfoNCE | valid item Recall@10 | `best_model.pt` + 周期/最终 dict；best 权重 one-shot test |
 | RPG | AdamW + cosine warmup | C 个 parallel head 的 token contrastive loss | valid **NDCG@10** | 原始 `state_dict` |
 | NoteLLM | AdamW + cosine warmup | 对称 GCL + 可选 CSFT | valid Recall@10 + patience | trainable checkpoint + tokenizer + LoRA `adapter/` |
 | GRAM | AdamW + linear warmup | T5 lexical-ID CE | valid Recall@10 | 原始 `state_dict` best/epoch/final |
 
-表中的“恢复”只表示当前 trainer 有直接加载路径；原始 state dict 仍可人工恢复模型权重，但不会恢复 optimizer、scheduler 或 epoch。
+SASRec、HSTU 和 COBRA 通过 `train.resume_from_checkpoint` 恢复训练。默认断点包含模型、优化器、训练进度、验证选择和随机状态，启用调度器或梯度缩放器时也保存相应状态。换输出目录续训时，保留来源目录的最佳断点，直到新训练选出更好的模型。具体字段和轮内恢复条件见[共享训练接口](unified-design.md)。
 
 ## 各路径的训练契约
 
 ### SASRec
 
-`model(input_ids, targets, negatives)` 接受 `[B,T]`。CE 模式计算完整 item vocab logits；BCE 模式只对正负 item embedding 打分。padding target 0 被 mask。`predict(input_ids, top_k)` 用最后一个有效位置的 hidden 与共享 item embedding 做全目录点积。
+`model(input_ids, targets, negatives)` 接受 `[B,T]`。CE 模式复用全目录 logits 计算损失，BCE 模式对正负样本打分。预测时仅对末位隐藏状态做全目录投影。
 
-当前多 GPU 注意事项：指标会全局 reduce，但 early-stop `break` 在 main-only 分支，final best checkpoint 也只在 main rank reload，之后所有 rank 又共同 eval。这可能造成 rank 控制流不一致，或混合 best/last 权重。发布多 GPU SASRec 数字前应修复或使用确认的单进程运行。
+SASRec 和 HSTU 默认只监督相邻真实交互。SASRec 将最后一个位置固定为 `max_seq_len - 1`，短序列的位置编号不随同批样本变化。复现旧实验或继续训练旧断点时添加 `--gin "train.legacy_padding=True"`。
 
 ### HSTU
 
 输入为 `input_ids/timestamps: [B,T]`。`loss_type="ce"` 使用全 vocab；`sampled_softmax` 的 `local` 按每个正例独立从本地完整 item table 有放回采样，`in_batch` 是显式独立选项，`global` 保留旧的共享去重目录负例，并可启用 L2 normalize + temperature。`use_temporal_bias=False` 仅关闭时间 RAB，位置 bias 由独立参数控制。
 
-HSTU 的 best/early-stop 变量在每个 rank 同步更新，保存后 barrier，final best 权重由每个 rank 加载，是当前 baseline 中更安全的分布式模板。
+HSTU 和 SASRec 使用同一个 `evaluate_next_item`。各进程按全局验证指标同步选模和早停，测试前各自回载选中的权重。
 
 ### TIGER
 
 `t5_collate` 将每个 code offset 成 `code + c*K + 1`。`Tiger.forward` 接受 `input_ids/attention_mask/labels`；纯 PyTorch [`modules/t5.py`](https://github.com/phonism/genrec/blob/main/genrec/modules/t5.py) 内部完成 encoder-decoder CE。生成固定 `C` 个 code，0 也是 EOS/pad/start。
 
-TIGER 的 DataLoader 固定 `num_workers=4`，trainer 不经 Accelerate，不支持自动多 GPU sharding。valid 改善时保存原始 state dict 并刷新 test cache。
+`train.num_workers` 默认是 4。设置正数 `train.eval_every_steps` 后，验证间隔按实际优化器更新次数计。默认在回载最佳权重后测试一次，显式设置 `train.test_during_training=True` 可启用历史测试流程。
+
+将 `train.save_training_state_every_steps` 设为正数后，训练器定期保存 `latest_training_state.pt`。续训时将 `train.resume_from_checkpoint` 指向该文件，并保留它引用的 `best_model.pt`。
 
 ### RQ-VAE
 
@@ -120,7 +124,7 @@ TIGER 的 DataLoader 固定 `num_workers=4`，trainer 不经 Accelerate，不支
 
 ### LCRec 与 OneRec SFT/CLM
 
-三者都给 HF causal LM 添加 SID special tokens并 resize embedding：
+三者在创建优化器前确定模型和词表。LCRec 和 OneRec SFT 只监督回答，OneRec CLM 对拼接后的商品 token 流做因果语言建模，忽略补齐位置。
 
 ```text
 prompt tokens | response SID/text tokens | EOS
@@ -129,11 +133,9 @@ label: -100...-100 | supervised tokens
 
 可选 LoRA 由 PEFT 注入；完整参数模式直接更新 backbone。checkpoint 是可被 `from_pretrained` 读取的目录，通常含 config、tokenizer 和 safetensors。`OneRec.save_pretrained()` 特别处理 wrapper 前缀，避免保存后出现双重 `model.` key；加载也兼容旧 wrapper-prefixed shard。
 
-LCRec 只缓存“valid 最优轮对应的 test 指标”，但周期目录仍按 epoch 保存，最后只写 `checkpoint_final`。如果需要最优权重，必须从 `best_epoch` 选择对应 `checkpoint_epoch_<best_epoch>`；不能把 final 自动称为 best。
+三者的 `checkpoint_path` 用于初始化模型和词表，优化器进度从头开始。`eval_only=True` 跳过优化器创建。验证选中模型时写入 `checkpoint_best/`，训练结束时另存 `checkpoint_final/`。各进程在内存中保留所选可训练参数的本地快照，测试前原地恢复。
 
-OneRec SFT 的 `checkpoint_best` 是 GRPO 默认上游依赖。它把 best 初值设为 `-inf`，即使首轮 R@10 为 0 也会生成 best，并让所有 rank 参与 `get_state_dict`/`save_pretrained`，可用于 FSDP。
-
-OneRec CLM 的 best/periodic/final 保存只在 main process 调用 `save_pretrained`，对普通 DDP/单进程可用，但不能直接宣称 FSDP-safe。
+Amazon 的 `grpo.gin` 用 OneRec SFT 的 `checkpoint_best/` 初始化策略。首轮有效验证即使 R@10 为 0 也能选中。使用 FSDP 时，各进程都要参与权重收集。
 
 ### OneRec GRPO
 
@@ -176,13 +178,13 @@ total = sparse_loss_weight * sparse_loss
       + dense_loss_weight  * dense_contrastive_loss
 ```
 
-`use_dense=False` 会将 dense 输入置零并关闭 InfoNCE；这种消融的主要可比较输出是 sparse-only 指标。trainer 没有 validation best selection，按配置频率记录 valid/test，`results.json` 使用最后一次已运行的 item-level test。checkpoint dict 支持 optimizer/scheduler/epoch 恢复。
+`use_dense=False` 会将 dense 输入置零并关闭 InfoNCE。开启评估时，COBRA 按验证集物品 Recall@10 选择 `best_model.pt`，在回载后进行一次测试并写入 `results.json`。读取权重使用断点中的 `model` 字段。`checkpoint_final.pt` 记录训练结束时的状态。
 
 ### RPG
 
 输入 item ID 经 `item_id2tokens` 取出 `C` 个 OPQ code embedding并平均，进入 GPT-2 backbone。每个位置的 hidden 分发给 `C` 个独立 ResBlock head，输出 `[B,T,C,D]`，而不是自回归生成 `C` 个 code。direct item score 聚合各 code 的 log-prob。
 
-可选 graph propagation 只作为额外 test 指标；headline `metrics` 保留 direct decoding。trainer 实际用 valid `NDCG@10` 选择 best，变量名 `best_recall` 不应影响文档语义。它和 SASRec 一样存在 main-only early break / best reload 后共同分布式 eval 的风险。
+RPG 按验证集 `NDCG@10` 选模。各进程均加载 `best_model.pt` 后再测试。`metrics` 记录直接解码结果，开启图传播后复用同一份测试样本，将额外指标写入 `extra.graph_metrics`。
 
 ### NoteLLM
 
@@ -196,8 +198,8 @@ total = sparse_loss_weight * sparse_loss
 
 | 类型 | 文件例子 | 能否独立重建模型 | 是否含 optimizer/scheduler |
 |---|---|---:|---:|
-| 原始 state dict | `best_model.pt`、`checkpoint_best.pt` | 否，需要相同 constructor/Gin | 否 |
-| 训练状态 dict | COBRA `checkpoint_final.pt` | 部分，需要 constructor | 是 |
+| 原始 state dict | TIGER、RPG 的 `best_model.pt` | 否，需要相同 constructor/Gin | 否 |
+| 训练状态 dict | SASRec、HSTU 的 `checkpoint_best.pt`，COBRA 的 `best_model.pt`，TIGER 的 `latest_training_state.pt` | 需要相同模型配置 | 含优化器及已启用的调度器 |
 | RQ-VAE dict | `checkpoint_epoch_*.pt` | 有 `model_config`，支持专用加载器 | 是 |
 | RQ-KMeans dict | `rqkmeans.pt` | 是，含 C/K/centroids | 不适用 |
 | HF directory | `checkpoint_best/` | 是，但仍需 SID/embedding artifact | 通常否 |

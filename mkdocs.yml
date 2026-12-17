@@ -63,6 +63,7 @@ nav:
       - 模型文档模板: models/template.md
   - 实现架构:
       - 架构总览: architecture/index.md
+      - 共享数据与训练接口: architecture/unified-design.md
       - 仓库地图: architecture/repository-map.md
       - 数据流水线: architecture/data-pipeline.md
       - Gin 配置系统: architecture/configuration.md
@@ -182,6 +183,7 @@ plugins:
             模型文档模板: Model Documentation Template
             实现架构: Architecture
             架构总览: Architecture Overview
+            共享数据与训练接口: Shared Data and Training Interfaces
             仓库地图: Repository Map
             数据流水线: Data Pipeline
             Gin 配置系统: Gin Configuration

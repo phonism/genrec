@@ -32,7 +32,7 @@ dataset/amazon/
 
 ## 交互划分协议
 
-Amazon 主路径通过 [`select_protocol_sequences()`](https://github.com/phonism/genrec/blob/main/genrec/data/evaluation_protocol.py) 共享协议。输入是：
+Amazon 序列适配器用 [`prepare_protocol_sequences()`](https://github.com/phonism/genrec/blob/main/genrec/data/evaluation_protocol.py) 排序并确定时间边界。输入按用户组织。
 
 ```python
 Dict[str, List[Tuple[int, int]]]
@@ -63,17 +63,17 @@ test target  = seq[-1], history = seq[:-1]
 - valid 使用验证时间窗内该用户的第一个可用 target；
 - test 使用 `valid_cutoff` 之后该用户的第一个可用 target。
 
-为复用原有 LOO 样本构造器，函数会在返回序列末尾复制已有交互作为**必定会被剥离的占位符**：train 末尾复制两次，valid 复制一次。占位符不应进入实际 history/target。
+`prefixes(phase)` 只包含当前分片可见的真实交互。训练前缀仅有一次交互时，该商品仍计入训练热度，但无法组成下一项监督样本。旧接口 `select_protocol_sequences()` 仍可为按末尾位置切分的脚本补占位符。新适配器通过 `for_split()` 复用排序结果和商品表，为每个分片分别构造样本。
 
 ```mermaid
 sequenceDiagram
     participant R as 原始用户交互
-    participant P as select_protocol_sequences
+    participant P as prepare_protocol_sequences
     participant D as 模型 Dataset
     R->>P: 按用户的 (timestamp, item_id)
     P->>P: 排序、min_seq_len、时间 cutoff
-    P->>D: 兼容 LOO 构造器的 sequence + ProtocolInfo
-    D->>D: 去掉 placeholder / 构造 history-target
+    P->>D: prefixes(phase) + ProtocolInfo
+    D->>D: 用可见交互构造 history-target
     D-->>D: 截断 max_seq_len、编码 SID 或文本
 ```
 
@@ -175,14 +175,14 @@ OneRec 数据集根据同一 encoder 重新加载 item embeddings，再用 centr
 
 ### SASRec / HSTU
 
-训练 Dataset 每用户一条，使用训练 prefix 的最后一个 item 作为显式 target；collator 将 `history + target` shift 成全位置监督：
+训练时每个有足够历史的用户生成一条样本。默认先构造相邻真实交互对，再分别左补零。例如历史 `[11, 12]` 和目标 `13` 补齐到四列后，输入为 `[0, 0, 11, 12]`，标签为 `[0, 0, 12, 13]`。复现旧版补齐逻辑时使用 `--gin "train.legacy_padding=True"`。
 
 | key | SASRec shape | HSTU shape | 说明 |
 |---|---|---|---|
 | `input_ids` | `[B,T]` | `[B,T]` | 左 padding，0 是 pad |
 | `targets` | `[B,T]` | `[B,T]` | shift 后正样本，pad 位为 0 |
 | `negatives` | `[B,T]`（仅 SASRec BCE） | — | 每个有效位置随机一个非正样本 |
-| `timestamps` | — | `[B,T]` | 左 padding；训练显式 target 的时间用最后 history 时间占位 |
+| `timestamps` | — | `[B,T]` | 只记录输入历史的时间戳，与 `input_ids` 一起截断和左补零 |
 
 eval collator 返回同形 `input_ids`，但 `targets: [B]` 是单个相关 item。
 
@@ -215,7 +215,7 @@ Dataset 保留 Python 字符串和目标元信息：
 }
 ```
 
-trainer 的 collator 再用当前 HF tokenizer 形成 `input_ids`、`attention_mask`、`labels: [B,L]`。prompt 的 label 通常 mask 为 `-100`，只监督 response；具体截断和 prompt 模板属于对应 trainer，而非共享 schema。
+LCRec 和 OneRec SFT 使用 [`llm_batches.py`](https://github.com/phonism/genrec/blob/main/genrec/trainers/llm_batches.py) 拼批。训练时将提示词和补齐位置的标签设为 `-100`。评估时仅编码提示词，`index2item` 的参考文本单独保存在 `responses` 中。验证和测试的序列推荐模板按用户、分片、协议和种子固定，详见[配对评测](../landscape/onerec-paired-evaluation.md)。
 
 任务样本差异：
 

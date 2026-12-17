@@ -54,10 +54,7 @@ flowchart LR
     D --> M[TopKAccumulator item-level]
 ```
 
-`from_sequences(semantic_ids, sequences, train_holdout=2)` 对每个序列只统计 `sequence[:-2]`。这同时适配：
-
-- LOO：剥离 valid/test；
-- global-temporal：共享 protocol 已在 train sequence 后追加两个会被剥离的 placeholder。
+TIGER、LCRec 和 OneRec 通过 `SemanticIdItemMapper.from_dataset(train_ds)` 读取 `training_sequences()`。这些序列已经按协议截取到训练边界，统计时保留全部交互，包括只有一条交互的训练前缀。若直接把这些前缀传给 `from_sequences`，要设置 `train_holdout=0`。默认值 2 适用于末尾仍保留验证和测试位置的旧格式。
 
 解析策略写入 SID 模型的 `results.json`：
 
@@ -93,7 +90,7 @@ collision_rate = (N - number_of_unique_full_SIDs) / N
 | HSTU | 同上；可带 temporal bias | 直接 item | sampled-softmax 只影响训练，eval 仍全目录 |
 | TIGER | T5 beam 输出 offset SID | mapper 后 item | 生成不使用 catalog PrefixTrie；非法 SID 会被丢弃 |
 | LCRec | 自定义 KV-cache beam 或 HF fallback | mapper 后 item | evaluator 的位置 mask 保证每位 codebook 合法，但不保证完整 tuple 在 catalog |
-| OneRec SFT/CLM | LCRec 共享 evaluator | mapper 后 item | 同时记录 per-code、exact、SID top-k |
+| OneRec SFT/CLM | SFT 与 LCRec 共享指令评估，CLM 对扁平序列解码 | mapper 后 item | 同时记录 per-code、exact、SID top-k |
 | OneRec GRPO | 训练 rollout 用 catalog PrefixTrie；评估仍复用 LCRec evaluator | mapper 后 item | PrefixTrie 只改变训练采样，不改变 headline 解析规则 |
 | COBRA | SID beam bucket + dense cosine BeamFusion | 直接返回 item | 另记 sparse SID 与 BeamFusion SID 诊断 |
 | RPG | 对全 item 聚合并行 code log-prob；可选 graph refinement | 直接 item | direct 是 headline；graph 放 `extra.graph_metrics` |
@@ -106,7 +103,7 @@ collision_rate = (N - number_of_unique_full_SIDs) / N
 
 ### LCRec / OneRec
 
-[`lcrec_trainer.evaluate()`](https://github.com/phonism/genrec/blob/main/genrec/trainers/lcrec_trainer.py) 同时评估：
+LCRec、OneRec SFT 和 GRPO 通过 [`llm_evaluation.evaluate()`](https://github.com/phonism/genrec/blob/main/genrec/trainers/llm_evaluation.py) 评估指令任务。
 
 - `seqrec`：beam top-k，产生 item headline 与 SID diagnostic；
 - `item2index`：greedy SID，记录各 code accuracy 和 exact；
@@ -146,19 +143,22 @@ GRAM 的 metric parser 将 `hit@5` → `Recall@5`，`ndcg@10` → `NDCG@10`。�
 
 ## 分布式聚合
 
-prepared eval DataLoader 会被 Accelerate 分片。正确顺序是：
+使用 Accelerate 分片的物品评估批次时，将 `accelerator` 传给 `update`，让评估器排除尾批中为对齐进程而重复的样本。整轮结束后只同步一次计数。
 
 ```python
-acc = TopKAccumulator(...)
+from genrec.core.evaluation import TopKEvaluator
+
+evaluator = TopKEvaluator(ks=(1, 5, 10))
 for batch in dataloader:
-    acc.accumulate(actual, predictions)
-acc.sync_across_processes(accelerator)  # reduce raw total / hit / dcg
-metrics = acc.reduce()                  # 最后才除以 total
+    predictions = predict_batch(batch)  # [B, K]
+    evaluator.update(batch["targets"], predictions, accelerator=accelerator)
+evaluator.sync(accelerator)
+metrics = evaluator.compute()
 ```
 
 不能先在每个 rank 求平均再简单平均 rank，因为最后一个 shard 大小可能不同。也不能只让 main rank进入含 collective 的 test eval。
 
-SASRec/HSTU/RPG/GRAM 使用等价的 scalar count reduce；LCRec/OneRec/COBRA 用 accumulator。TIGER 是单进程，无跨 rank 汇总。
+多任务评估在按任务过滤前排除重复行。若已用 `gather_for_metrics` 收集全局结果，直接统计即可，再次裁剪或归并都会造成重复处理。TIGER 只用单进程。可用 `python -m scripts.verify_distributed_training` 在两个 CPU 进程上核验尾批和续训行为。
 
 ## 结果 artifact
 
