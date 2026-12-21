@@ -191,12 +191,12 @@ def _torch_kmeans_layer(
         min_dist_sq = torch.minimum(min_dist_sq, dist_sq)
 
     x_sq = x.square().sum(dim=1, keepdim=True)
-    codes = torch.zeros(n, dtype=torch.long, device=dev)
+    codes: Optional[torch.Tensor] = None
     for _ in range(max_iter):
         c_sq = centroids.square().sum(dim=1).unsqueeze(0)
         dists = (x_sq + c_sq - 2.0 * (x @ centroids.T)).clamp(min=0.0)
         new_codes = dists.argmin(dim=1)
-        if torch.equal(new_codes, codes):
+        if codes is not None and torch.equal(new_codes, codes):
             break
         codes = new_codes
 
