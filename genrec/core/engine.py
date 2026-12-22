@@ -116,7 +116,7 @@ class TrainConfig:
         if self.monitor_mode == "max":
             return value > best + self.min_delta
         if self.monitor_mode == "min":
-            return value <= best - self.min_delta
+            return value < best - self.min_delta
         return False
 
     def initial_best(self) -> float:

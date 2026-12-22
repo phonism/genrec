@@ -81,7 +81,7 @@ def efficient_rotation_trick_transform(u, q, e):
         e -
         2 * (e @ rearrange(w, "b d -> b d 1") @ rearrange(w, "b d -> b 1 d")) +
         2 * (e @ rearrange(u, "b d -> b d 1").detach() @ rearrange(q, "b d -> b 1 d").detach())
-    ).squeeze()
+    ).squeeze(1)
 
 
 @torch.no_grad()
@@ -100,6 +100,8 @@ def _sinkhorn_knopp(
     returns: (B, K) optimal transport matrix P, satisfies row and column constraints
     """
     K = torch.exp(-cost / eps)
+    row_marginals = row_marginals.to(device=K.device, dtype=K.dtype)
+    col_marginals = col_marginals.to(device=K.device, dtype=K.dtype)
 
     u = torch.ones_like(row_marginals)
     v = torch.ones_like(col_marginals)
@@ -249,8 +251,8 @@ class Quantize(nn.Module):
                 amp = max_d - mid + 1e-5
                 dist_norm = ((dist - mid) / amp).double()
 
-                row_marginals = torch.full((B, ), 1. / B, device=self.device)
-                col_marginals = torch.full((K, ), 1. / K, device=self.device)
+                row_marginals = torch.full((B, ), 1. / B, device=self.device, dtype=torch.double)
+                col_marginals = torch.full((K, ), 1. / K, device=self.device, dtype=torch.double)
 
                 P = _sinkhorn_knopp(
                     cost=dist_norm,

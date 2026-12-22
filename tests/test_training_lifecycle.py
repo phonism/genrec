@@ -366,3 +366,22 @@ def test_invalid_epoch_intervals_are_rejected():
         TrainConfig(eval_every_epoch=0)
     with pytest.raises(ValueError, match="save_every_epoch"):
         TrainConfig(save_every_epoch=-1)
+
+
+def test_min_mode_ties_do_not_reset_early_stopping(tmp_path):
+    cfg = TrainConfig(monitor_mode="min", min_delta=0.0)
+    assert cfg.is_better(0.5, cfg.initial_best()) is True
+    assert cfg.is_better(0.5, 0.5) is False
+    assert cfg.is_better(0.49, 0.5) is True
+
+    res, calls = _run(
+        tmp_path,
+        batches=4,
+        epochs=5,
+        scores=[0.5, 0.5, 0.5],
+        monitor_mode="min",
+        patience=1,
+    )
+    assert res.best_epoch == 0
+    assert len(res.history) == 2
+    assert calls == [("valid", 4), ("valid", 8), ("test", 4)]

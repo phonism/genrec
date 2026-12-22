@@ -1,11 +1,10 @@
 """
 kmeans
 """
+from typing import NamedTuple, Optional
+
 import numpy as np
 import torch
-
-from einops import rearrange
-from typing import NamedTuple
 
 
 def kmeans_init_(tensor: torch.Tensor, x: torch.Tensor):
@@ -22,7 +21,7 @@ def kmeans_init_(tensor: torch.Tensor, x: torch.Tensor):
     with torch.no_grad():
         k, _ = tensor.shape
         kmeans_out = Kmeans(k=k).run(x)
-        tensor.data.copy_(kmeans_out.centroids)
+        tensor.data.copy_(kmeans_out.centroids.to(dtype=tensor.dtype, device=tensor.device))
 
 
 class KmeansOutput(NamedTuple):
@@ -40,9 +39,13 @@ class Kmeans:
     def __init__(
         self,
         k: int,
-        max_iters: int = None,
+        max_iters: Optional[int] = 100,
         stop_threshold: float = 1e-10
     ) -> None:
+        if k < 1:
+            raise ValueError(f"k must be positive, got {k}")
+        if max_iters is not None and max_iters < 0:
+            raise ValueError(f"max_iters must be non-negative, got {max_iters}")
         self.k = k
         self.iters = max_iters
         self.stop_threshold = stop_threshold
@@ -50,29 +53,44 @@ class Kmeans:
         self.assignment = None
 
     def _init_centroids(self, x: torch.Tensor) -> None:
-        B, D = x.shape
-        init_idx = np.random.choice(B, self.k, replace=False)
-        self.centroids = x[init_idx, :]
+        B, _ = x.shape
+        if B == 0:
+            raise ValueError("Cannot initialize Kmeans on an empty tensor")
+        init_idx = np.random.choice(B, self.k, replace=B < self.k)
+        self.centroids = x[init_idx, :].detach().clone()
         self.assignment = None
 
-    def _update_centroids(self, x: torch.Tensor) -> torch.Tensor:
-        squared_pw_dist = (
-            rearrange(x, "b d -> b 1 d") - rearrange(self.centroids, "b d -> 1 b d")
-        ) ** 2
-        centroid_idx = (squared_pw_dist.sum(axis=2)).min(axis=1).indices
-        assigned = (
-            rearrange(torch.arange(self.k, device=x.device), "d -> d 1") == centroid_idx
-        )
+    @staticmethod
+    def _work_dtype(x: torch.Tensor) -> torch.dtype:
+        return torch.float64 if x.dtype == torch.float64 else torch.float32
 
-        for cluster in range(self.k):
-            is_assigned_to_c = assigned[cluster]
-            if not is_assigned_to_c.any():
-                if x.size(0) > 0:
-                    self.centroids[cluster, :] = x[torch.randint(0, x.size(0), (1,))].squeeze(0)
-                else:
-                    raise ValueError("Can not choose random element from x, x is empty")
-            else:
-                self.centroids[cluster, :] = x[is_assigned_to_c, :].mean(axis=0)
+    @classmethod
+    def _assign(cls, x: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
+        dtype = cls._work_dtype(x)
+        dists = torch.cdist(x.to(dtype), centroids.to(dtype), p=2.0)
+        return dists.argmin(dim=1)
+
+    def _update_centroids(self, x: torch.Tensor) -> None:
+        dtype = self._work_dtype(x)
+        x_work = x.to(dtype)
+        centroid_idx = self._assign(x, self.centroids)
+        counts = torch.bincount(centroid_idx, minlength=self.k)
+        sums = torch.zeros_like(self.centroids, dtype=dtype)
+        sums.index_add_(0, centroid_idx, x_work)
+
+        alive = counts > 0
+        self.centroids[alive] = (
+            sums[alive] / counts[alive].unsqueeze(1).to(dtype)
+        ).to(self.centroids.dtype)
+
+        if not bool(alive.all().item()):
+            dead_ids = (~alive).nonzero(as_tuple=False).squeeze(-1)
+            err = (x_work - self.centroids[centroid_idx].to(dtype)).square().sum(dim=1)
+            farthest = torch.argsort(err, descending=True)
+            n = x.size(0)
+            for idx_pos, cid in enumerate(dead_ids.tolist()):
+                self.centroids[cid] = x[farthest[idx_pos % n]]
+
         self.assignment = centroid_idx
 
     def run(self, x: torch.Tensor) -> KmeansOutput:
@@ -89,10 +107,11 @@ class Kmeans:
         while self.iters is None or i < self.iters:
             old_c = self.centroids.clone()
             self._update_centroids(x)
-            if torch.norm(self.centroids - old_c, dim=1).max() < self.stop_threshold:
+            if torch.norm((self.centroids - old_c).float(), dim=1).max() < self.stop_threshold:
                 break
             i += 1
 
+        self.assignment = self._assign(x, self.centroids)
         return KmeansOutput(
             centroids=self.centroids,
             assignment=self.assignment

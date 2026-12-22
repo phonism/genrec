@@ -168,6 +168,8 @@ def _torch_kmeans_layer(
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     x = torch.as_tensor(data, dtype=torch.float32, device=dev)
     n, d = x.shape
+    if k < 1:
+        raise ValueError(f"codebook_size ({k}) must be positive")
     if k > n:
         raise ValueError(f"codebook_size ({k}) cannot exceed number of items ({n})")
 
@@ -236,6 +238,8 @@ class RqKmeansTokenizer(ItemTokenizer):
     ) -> None:
         if backend not in {"torch", "auto", "full", "minibatch"}:
             raise ValueError(f"unsupported RqKmeansTokenizer backend: {backend!r}")
+        if num_layers < 1 or codebook_size < 1:
+            raise ValueError("num_layers and codebook_size must be positive")
         self.num_layers = num_layers
         self.codebook_size = codebook_size
         self.backend = backend
@@ -336,9 +340,16 @@ class RqKmeansTokenizer(ItemTokenizer):
 
     @classmethod
     def load(cls, path: str | Path) -> "RqKmeansTokenizer":
+        import sys
         import numpy as np
         import torch
 
+        # Backwards-compat: ckpts saved with numpy 2.x reference `numpy._core` in
+        # the pickle stream, which doesn't exist in numpy 1.x.
+        if not hasattr(np, "_core"):
+            sys.modules.setdefault("numpy._core", np.core)
+            sys.modules.setdefault("numpy._core.multiarray", np.core.multiarray)
+            sys.modules.setdefault("numpy._core.numeric", np.core.numeric)
         state = torch.load(str(path), map_location="cpu", weights_only=False)
         obj = cls(
             num_layers=int(state["n_layers"]),

@@ -122,8 +122,18 @@ class RqKmeans:
                     far_idx = np.argsort(-err)
                     for i, c in enumerate(dead):
                         centroids[c] = residual[far_idx[i % N]]
-                    # Reassign with patched centroids (one extra Lloyd step)
+                    # One full extra Lloyd step (E-step + M-step) and final assignment
                     x_sq = (residual ** 2).sum(axis=1, keepdims=True)
+                    c_sq = (centroids ** 2).sum(axis=1, keepdims=True).T
+                    dist = x_sq + c_sq - 2 * residual @ centroids.T
+                    codes = dist.argmin(axis=1)
+
+                    counts = np.bincount(codes, minlength=self.codebook_size)
+                    alive = counts > 0
+                    sums = np.zeros_like(centroids)
+                    np.add.at(sums, codes, residual)
+                    centroids[alive] = sums[alive] / counts[alive, None]
+
                     c_sq = (centroids ** 2).sum(axis=1, keepdims=True).T
                     dist = x_sq + c_sq - 2 * residual @ centroids.T
                     codes = dist.argmin(axis=1)

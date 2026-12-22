@@ -150,3 +150,35 @@ def test_from_pretrained_preserves_reference_mlp_and_loss_options(tmp_path):
         for layer in loaded.encoder.modules()
         if isinstance(layer, torch.nn.Linear)
     )
+
+
+def test_quantize_sinkhorn_forward_matches_double_precision_dtype():
+    torch.manual_seed(0)
+    quantize = Quantize(
+        embed_dim=4,
+        n_embed=4,
+        do_kmeans_init=False,
+        forward_mode=QuantizeForwardMode.SINKHORN,
+    )
+    quantize.train()
+    x = torch.randn(8, 4)
+    out = quantize(x, temperature=0.2)
+    assert out.embeddings.shape == (8, 4)
+    assert out.ids.shape == (8,)
+    assert torch.isfinite(out.loss).all()
+
+
+def test_rotation_trick_preserves_batch_dimension_for_single_item():
+    torch.manual_seed(0)
+    config = {
+        **_config(),
+        "codebook_kmeans_init": False,
+        "codebook_mode": QuantizeForwardMode.ROTATION_TRICK,
+        "codebook_last_layer_mode": QuantizeForwardMode.ROTATION_TRICK,
+        "n_layers": 2,
+    }
+    model = RqVae(**config)
+    model.train()
+    out = model.get_semantic_ids(torch.randn(1, 4), gumbel_t=0.2)
+    assert out.sem_ids.shape == (1, 2)
+    assert out.embeddings.shape == (1, 2, 2)
